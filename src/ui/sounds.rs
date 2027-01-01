@@ -83,14 +83,16 @@ impl Ears {
     /// A missing device only means silence. Work never waits for a sound.
     fn play(&mut self, event: Event) {
         self.heard = Some(event);
-        if self.silent {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.playing = start(event, self.sounds.volume);
+        if !self.silent {
+            self.start(event);
         }
     }
+    #[cfg(target_os = "macos")]
+    fn start(&mut self, event: Event) {
+        self.playing = start(event, self.sounds.volume);
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn start(&mut self, _: Event) {}
 }
 #[cfg(target_os = "macos")]
 fn start(event: Event, volume: u8) -> Option<objc2::rc::Retained<objc2_app_kit::NSSound>> {
