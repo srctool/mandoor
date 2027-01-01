@@ -621,6 +621,8 @@ struct Running {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Signal>,
     duplicate_session: bool,
+    /// Its state could not be recorded. Later signals no longer count.
+    broken: bool,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -670,52 +672,7 @@ impl Pool {
             .map(|w| w.id)
             .collect::<Vec<_>>();
         for id in candidates {
-            let worker = engine.state.worker(id)?.clone();
-            ensure!(
-                worker.backend_pid.is_none() && worker.backend_session.is_none(),
-                "Dispatch already recorded"
-            );
-            if worker.status() == Status::Stopping {
-                engine.transition(
-                    id,
-                    now,
-                    Status::Cancelled,
-                    "Cancelled before dispatch",
-                    None,
-                )?;
-                continue;
-            }
-            let task = engine.state.tasks[&worker.task].clone();
-            let target = match Target::find(&task, &worker, paths) {
-                Ok(target) => target,
-                Err(why) => {
-                    engine.transition(id, now, Status::Failed, &why, None)?;
-                    continue;
-                }
-            };
-            let (tx, rx) = mpsc::sync_channel(12);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let monitor = Arc::new(Monitor::new());
-            self.active.insert(
-                id,
-                Running {
-                    monitor: monitor.clone(),
-                    cancel: cancel.clone(),
-                    rx,
-                    duplicate_session: false,
-                },
-            );
-            thread::spawn(move || {
-                let (status, message) = execute(target, &task, &worker, &tx, cancel, monitor)
-                    .unwrap_or_else(|err| {
-                        if err.is::<NoQuota>() {
-                            (Status::WaitingInput, NoQuota.to_string())
-                        } else {
-                            (Status::Failed, format!("{err:#}"))
-                        }
-                    });
-                let _ = tx.send(Signal::End(status, message));
-            });
+            engine.isolated(id, now, |e| self.dispatch(e, paths, id, now))?;
         }
         let mut finished = vec![];
         for (&id, job) in &mut self.active {
@@ -734,16 +691,24 @@ impl Pool {
                         Signal::End(s, m)
                     }
                 };
-                match event {
-                    Signal::Dispatch(pid, gate) if !stopping => {
-                        engine.record(now, Change::CodexDispatch(id, pid, process::birth(pid)))?;
-                        self.pending.push(gate);
+                let quiet = stopping || job.broken || job.duplicate_session;
+                let stands = match event {
+                    Signal::Dispatch(pid, gate) if !quiet => {
+                        let dispatched = Change::CodexDispatch(id, pid, process::birth(pid));
+                        let stands = engine.isolated(id, now, |e| e.record(now, dispatched))?;
+                        // Without its record the gate closes and no prompt is sent.
+                        if stands {
+                            self.pending.push(gate);
+                        }
+                        stands
                     }
-                    Signal::Connected if !stopping => {
+                    Signal::Connected if !quiet => {
                         let message = format!("{name} connected. Waiting for response.");
-                        engine.transition(id, now, Status::Running, &message, None)?;
+                        engine.isolated(id, now, |e| {
+                            e.transition(id, now, Status::Running, &message, None)
+                        })?
                     }
-                    Signal::Ready(session) if !stopping => {
+                    Signal::Ready(session) if !quiet => {
                         if engine
                             .state
                             .workers
@@ -756,44 +721,51 @@ impl Pool {
                             job.cancel.store(true, Ordering::Release);
                             continue;
                         }
-                        if engine.state.workers[&id].status() == Status::Starting {
-                            let message = format!("{name} connected. Waiting for response.");
-                            engine.transition(id, now, Status::Running, &message, None)?;
-                        }
-                        engine.record(now, Change::CodexThread(id, session))?;
+                        engine.isolated(id, now, |e| {
+                            if e.state.workers[&id].status() == Status::Starting {
+                                let message = format!("{name} connected. Waiting for response.");
+                                e.transition(id, now, Status::Running, &message, None)?;
+                            }
+                            e.record(now, Change::CodexThread(id, session))
+                        })?
                     }
-                    Signal::Message(text) if !stopping && !job.duplicate_session => {
-                        engine.record(now, Change::CodexMessage(id, text))?;
-                    }
-                    Signal::Usage(usage) if !stopping && !job.duplicate_session => {
-                        engine.record(now, Change::CodexUsage(id, usage))?;
-                    }
+                    Signal::Message(text) if !quiet => engine
+                        .isolated(id, now, |e| e.record(now, Change::CodexMessage(id, text)))?,
+                    Signal::Usage(usage) if !quiet => engine
+                        .isolated(id, now, |e| e.record(now, Change::CodexUsage(id, usage)))?,
                     Signal::End(status, message) => {
-                        if stopping && status != Status::Interrupted {
-                            engine.transition(
-                                id,
-                                now,
-                                Status::Cancelled,
-                                &format!("{name} stopped"),
-                                None,
-                            )?;
-                        } else if job.duplicate_session && status != Status::Interrupted {
-                            engine.transition(
-                                id,
-                                now,
-                                Status::Failed,
-                                &format!("{name} reused an existing session ID"),
-                                None,
-                            )?;
-                        } else if status == Status::WaitingInput {
-                            engine.block_quota(id, now)?;
-                        } else {
-                            engine.transition(id, now, status, &message, None)?;
-                        }
+                        let ended = status != Status::Interrupted;
+                        let (broken, duplicate) = (job.broken, job.duplicate_session);
+                        engine.isolated(id, now, |e| {
+                            let (status, message) = if stopping && ended {
+                                (Status::Cancelled, format!("{name} stopped"))
+                            } else if broken {
+                                // Set aside already. Free its slot once the
+                                // process is known to have stopped.
+                                if !ended || e.state.worker(id)?.status().terminal() {
+                                    return Ok(());
+                                }
+                                let message =
+                                    format!("{name} stopped. Mandoor could not record its work.");
+                                (Status::Failed, message)
+                            } else if duplicate && ended {
+                                let message = format!("{name} reused an existing session ID");
+                                (Status::Failed, message)
+                            } else if status == Status::WaitingInput {
+                                return e.block_quota(id, now);
+                            } else {
+                                (status, message)
+                            };
+                            e.transition(id, now, status, &message, None)
+                        })?;
                         finished.push(id);
                         break;
                     }
-                    _ => {}
+                    _ => true,
+                };
+                if !stands {
+                    job.broken = true;
+                    job.cancel.store(true, Ordering::Release);
                 }
             }
         }
@@ -801,6 +773,62 @@ impl Pool {
             self.active.remove(&id);
         }
         end_survivors(engine, now, |id| self.active.contains_key(&id))
+    }
+    fn dispatch(
+        &mut self,
+        engine: &mut Engine,
+        paths: &crate::paths::Paths,
+        id: Id,
+        now: u64,
+    ) -> Result<()> {
+        let worker = engine.state.worker(id)?.clone();
+        ensure!(
+            worker.backend_pid.is_none() && worker.backend_session.is_none(),
+            "Dispatch already recorded"
+        );
+        if worker.status() == Status::Stopping {
+            engine.transition(
+                id,
+                now,
+                Status::Cancelled,
+                "Cancelled before dispatch",
+                None,
+            )?;
+            return Ok(());
+        }
+        let task = engine.state.tasks[&worker.task].clone();
+        let target = match Target::find(&task, &worker, paths) {
+            Ok(target) => target,
+            Err(why) => {
+                engine.transition(id, now, Status::Failed, &why, None)?;
+                return Ok(());
+            }
+        };
+        let (tx, rx) = mpsc::sync_channel(12);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let monitor = Arc::new(Monitor::new());
+        self.active.insert(
+            id,
+            Running {
+                monitor: monitor.clone(),
+                cancel: cancel.clone(),
+                rx,
+                duplicate_session: false,
+                broken: false,
+            },
+        );
+        thread::spawn(move || {
+            let (status, message) = execute(target, &task, &worker, &tx, cancel, monitor)
+                .unwrap_or_else(|err| {
+                    if err.is::<NoQuota>() {
+                        (Status::WaitingInput, NoQuota.to_string())
+                    } else {
+                        (Status::Failed, format!("{err:#}"))
+                    }
+                });
+            let _ = tx.send(Signal::End(status, message));
+        });
+        Ok(())
     }
 }
 
@@ -823,8 +851,10 @@ fn end_survivors(engine: &mut Engine, now: u64, owned: impl Fn(Id) -> bool) -> R
         if !process::gone(pid) {
             process::stop_survivor(pid, w.backend_birth.as_deref());
         } else if Provider::from_adapter(&w.config.adapter).is_none_or(Provider::owns_work) {
-            engine.transition(w.id, now, Status::Cancelled, crate::kill::STOPPED, None)?;
-            engine.schedule(now)?;
+            engine.isolated(w.id, now, |e| {
+                e.transition(w.id, now, Status::Cancelled, crate::kill::STOPPED, None)?;
+                e.schedule(now)
+            })?;
         }
     }
     Ok(())
@@ -866,6 +896,56 @@ mod tests {
 
     const START: &str = "{\"type\":\"thread.started\",\"thread_id\":\"test\"}\n";
     const MESSAGE: &str = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"response\"}}\n";
+
+    #[test]
+    fn a_report_that_cannot_be_recorded_stops_only_its_own_agent() {
+        let scenarios = [Scenario::Pause, Scenario::Pause];
+        let (_dir, paths, _, mut engine, _) = crate::journal::tests::lab(&scenarios);
+        let mut pool = Pool::default();
+        let mut agents = vec![];
+        for (id, w) in &mut engine.state.workers {
+            w.config.adapter = CODEX.into();
+            w.backend_pid = Some(u32::MAX >> 1);
+            w.progress.status = Status::Running;
+            let (tx, rx) = mpsc::sync_channel(12);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let running = Running {
+                monitor: Arc::new(Monitor::new()),
+                cancel: cancel.clone(),
+                rx,
+                duplicate_session: false,
+                broken: false,
+            };
+            pool.active.insert(*id, running);
+            agents.push((*id, tx, cancel));
+        }
+        let [(bad, to_bad, stop_bad), (good, to_good, stop_good)] = &agents[..] else {
+            unreachable!()
+        };
+        // Text before the session ID is refused by the journal.
+        to_bad.send(Signal::Message("early".into())).unwrap();
+        to_good.send(Signal::Ready("session-1".into())).unwrap();
+        let mut turn = |engine: &mut Engine, now| {
+            engine
+                .absorb(&paths, |e| pool.poll(e, &paths, now))
+                .unwrap();
+        };
+        turn(&mut engine, 10);
+        // Its process may still run, so the slot stays reserved until it ends.
+        let w = engine.state.worker(*bad).unwrap();
+        assert_eq!(w.status(), Status::Interrupted);
+        assert!(w.progress.message.contains("could not record"));
+        assert!(stop_bad.load(Ordering::Acquire) && !stop_good.load(Ordering::Acquire));
+        let w = engine.state.worker(*good).unwrap();
+        assert_eq!(w.backend_session.as_deref(), Some("session-1"));
+        let end = |text: &str, status| Signal::End(status, text.into());
+        to_bad.send(end("late", Status::Completed)).unwrap();
+        to_good.send(end("Answer", Status::Completed)).unwrap();
+        turn(&mut engine, 20);
+        let status = |id| engine.state.worker(id).unwrap().status();
+        assert_eq!(status(*bad), Status::Failed);
+        assert_eq!(status(*good), Status::Completed);
+    }
 
     #[test]
     fn only_explicit_provider_exhaustion_requests_an_account_switch() {

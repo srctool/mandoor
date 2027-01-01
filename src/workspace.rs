@@ -274,7 +274,12 @@ impl Pool {
                 .thread
                 .join()
                 .unwrap_or_else(|_| Err(anyhow!("Git work stopped unexpectedly")));
-            engine.git_finished(key, result, now)?;
+            match key.1 {
+                Some(id) => {
+                    engine.isolated(id, now, |e| e.git_finished(key, result, now))?;
+                }
+                None => engine.git_finished(key, result, now)?,
+            }
         }
         Ok(())
     }

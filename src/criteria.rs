@@ -368,7 +368,7 @@ impl Engine {
                 {
                     continue;
                 }
-                found.push(Change::Verdict(
+                let verdict = Change::Verdict(
                     task.id,
                     Verdict {
                         criterion: n,
@@ -388,10 +388,14 @@ impl Engine {
                         },
                         at: now,
                     },
-                ));
+                );
+                found.push((w.id, verdict));
             }
         }
-        found.into_iter().try_for_each(|v| self.record(now, v))
+        for (worker, verdict) in found {
+            self.isolated(worker, now, |e| e.record(now, verdict))?;
+        }
+        Ok(())
     }
     pub(crate) fn return_for_correction(&mut self, shown: Return, now: u64) -> Result<()> {
         for (i, item) in shown.items.into_iter().enumerate() {

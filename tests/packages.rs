@@ -5,7 +5,7 @@ use mandoor::{
     engine::{Answer, Draft, Reply, Scenario, Status, Work},
     paths::Paths,
     platform::UnixStream,
-    runtime::{Action, Response, View},
+    runtime::{self, Action, Response, View},
 };
 use std::{
     fs,
@@ -79,9 +79,21 @@ impl App {
         let mut stream = UnixStream::connect(self.data.socket())?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        stream.write_all(&serde_json::to_vec(&(identity, action))?)?;
+        // This test talks to both flavors, so it writes the frame itself.
+        let frame = serde_json::json!({
+            "app": identity,
+            "protocol": runtime::PROTOCOL,
+            "action": action,
+        });
+        stream.write_all(&serde_json::to_vec(&frame)?)?;
         stream.shutdown(std::net::Shutdown::Write)?;
-        Ok(serde_json::from_reader(BufReader::new(stream))?)
+        let reply: serde_json::Value = serde_json::from_reader(BufReader::new(stream))?;
+        anyhow::ensure!(
+            reply["error"] != "Wrong application identity",
+            "Refused by {}",
+            self.id
+        );
+        Ok(serde_json::from_value(reply)?)
     }
 
     fn send(&self, action: Action) -> Response {

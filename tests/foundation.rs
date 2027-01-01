@@ -1627,8 +1627,8 @@ fn torn_writes_and_corrupt_history_fail_closed_without_losing_evidence() {
     let mut migrated = Engine::recover(&f.paths, 200).unwrap().0;
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
     migrated.commit(&f.paths, |e| e.tick(201)).unwrap();
-    let v2: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(v2["schema_version"], 2);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], mandoor::journal::JOURNAL);
     assert_eq!(Engine::load(&f.paths).unwrap().state.tasks.len(), 1);
 }
 

@@ -8,7 +8,7 @@ pub mod engine;
 pub mod handoff;
 pub mod history;
 pub mod interview;
-mod journal;
+pub mod journal;
 pub mod kill;
 pub mod memory;
 pub mod mock;

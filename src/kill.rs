@@ -275,7 +275,9 @@ impl Engine {
             .map(|w| w.id)
             .collect();
         for id in &ready {
-            self.transition(*id, now, Status::Cancelled, STOPPED, None)?;
+            self.isolated(*id, now, |e| {
+                e.transition(*id, now, Status::Cancelled, STOPPED, None)
+            })?;
         }
         if !ready.is_empty() {
             self.schedule(now)?;

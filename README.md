@@ -269,9 +269,21 @@ If the folder is unavailable, the task result is unaffected. The project shows t
 
 ### Recovery after a crash
 
-At startup, Mandoor checks the journal version, checksum, event sequence and worker assignments before scheduling work. Existing version 1 journals upgrade to version 2 on the next write. After that upgrade, use a build that understands version 2. If recovery stops, preserve the entire runtime directory, including hidden files, before restoring a known good backup. A staged file is never promoted automatically.
+At startup, Mandoor checks the journal version, checksum, event sequence and worker assignments before scheduling work. Journals of versions 1 and 2 upgrade to version 3 on the next write. After that, use a build that understands version 3. A journal from a newer Mandoor is left alone, and the message names the version that wrote it. If recovery stops, preserve the entire runtime directory, including hidden files, before restoring a known good backup. A staged file is never promoted automatically.
 
 Open **Sessions** to see recovered workers and the last confirmed step. Pending questions and approvals retain their original IDs. If the runtime stopped between a simulated approval and its confirmation, the worker is marked **Interrupted** and holds its slot. Review the task before cancelling it. Resending the approval and resuming that worker are blocked. Ordinary disconnected mock workers can be resumed.
+
+### When Mandoor cannot save
+
+If the disk is full or the data folder cannot be written, the runtime keeps running. Results that agents already reported wait in memory, and Mandoor tries to save them about once a second. Until that works, the window shows the reason, no new work starts and every action is refused without changing anything, including **Cancel** and **Kill**. The task list keeps showing the last saved state. If the runtime stops before it can save, those results are lost and the affected external sessions come back as **Interrupted**.
+
+If one worker reaches a state that Mandoor cannot record, only that worker stops and shows the reason. Other workers and projects continue.
+
+### After an update
+
+The window and the runtime are separate processes, so they can come from different versions. A newer window replaces an older runtime as soon as that runtime has no open work. Until then it names the version to open to finish or cancel the work. An older window never stops a newer runtime.
+
+Developers: `tests/formats.rs` fails when a command or a saved event is added, removed or renamed. Raise `PROTOCOL` in `src/runtime.rs` or `JOURNAL` in `src/journal.rs`, and keep a sample journal of the last version in `tests/fixtures/journals`. The test cannot see a changed field.
 
 ### Desktop verification
 
@@ -289,7 +301,7 @@ To test blocked clients and mixed Git work independently, run `cargo test --lock
 
 Run the five desktop IPC tests in sequence with `cargo test --locked --test ipc -- --ignored --test-threads=1`. Add `--features production` before `--test` for prod. The release test uses the keyboard to decide two tasks with matching descriptions through **Overview** and **Need Approval**. The timeline test uses a disposable Git project. It follows the retry from both worker filters and checks copying an older and a newer combined commit through a private test clipboard. It leaves the system clipboard and project checkout alone.
 
-After packaging both flavors in the default target directory, run `cargo test --locked --test packages -- --ignored`. This starts the two packaged runtimes under one temporary data parent. The test sends replies with the wrong app identity, makes opposite decisions on matching request IDs and reopens both apps in reverse order. Two “Wrong application identity” messages are expected. With both input and approval pending, the test also stops dev and answers the prod input while dev is offline. It checks the recovered request IDs, settings, task journals and Markdown histories.
+After packaging both flavors in the default target directory, run `cargo test --locked --test packages -- --ignored`. This starts the two packaged runtimes under one temporary data parent. The test sends replies with the wrong app identity, makes opposite decisions on matching request IDs and reopens both apps in reverse order. With both input and approval pending, the test also stops dev and answers the prod input while dev is offline. It checks the recovered request IDs, settings, task journals and Markdown histories.
 
 For a manual screen reader check, use a disposable mock project. Assign two instances of the same role to Approval. Cancel one, then open each request from its expanded timeline row using the keyboard. Listen for the instance and event numbers. Check that only the open request offers Approve and Reject, and that Escape returns to the originating link. Repeat at the minimum window size with **Larger text** and both palettes. The automated macOS test checks button roles and focus in the accessibility tree. It cannot verify spoken output.
 

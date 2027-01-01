@@ -153,7 +153,9 @@ impl Engine {
             })
             .collect();
         for worker in expired {
-            self.resolve_mock_request(worker, now, ReplyResult::Expired)?;
+            self.isolated(worker, now, |e| {
+                e.resolve_mock_request(worker, now, ReplyResult::Expired)
+            })?;
         }
         Ok(())
     }
@@ -230,121 +232,127 @@ impl Engine {
             .map(|w| w.id)
             .collect();
         for id in ready {
-            let w = self.state.worker(id)?;
-            let elapsed = now.saturating_sub(w.progress.since);
-            match w.status() {
-                Starting => self.transition(id, now, Running, "Mock session started", None)?,
-                RateLimited if elapsed >= 3000 => {
-                    self.transition(id, now, Running, "Rate limit cleared", None)?
-                }
-                Running if w.progress.step > 2 => {
-                    if elapsed < 1500 {
-                        continue;
-                    }
-                    self.complete_mock(id, now)?
-                }
-                Running if elapsed >= 1200 => {
-                    let (status, message, kind) = match w.scenario {
-                        Scenario::Complete if elapsed < 5000 => continue,
-                        Scenario::Complete => {
-                            self.complete_mock(id, now)?;
-                            continue;
-                        }
-                        Scenario::Input => (
-                            WaitingInput,
-                            "What should this simulated worker check?",
-                            Some(Kind::Text),
-                        ),
-                        Scenario::Clarification => (
-                            WaitingInput,
-                            "Which requirement should this worker clarify?",
-                            Some(Kind::Clarification),
-                        ),
-                        Scenario::Confirmation => (
-                            WaitingInput,
-                            "Continue the simulation with the current scope?",
-                            Some(Kind::Confirmation),
-                        ),
-                        Scenario::Single => (
-                            WaitingInput,
-                            "Choose one area to review.",
-                            Some(Kind::Single),
-                        ),
-                        Scenario::Multiple => (
-                            WaitingInput,
-                            "Choose the areas to review.",
-                            Some(Kind::Multiple),
-                        ),
-                        Scenario::Authentication => (
-                            WaitingInput,
-                            "Sign-in required. Never paste credentials here. Cancel this simulation and use your provider's login flow.",
-                            Some(Kind::Authentication),
-                        ),
-                        Scenario::Approval if w.config.writes == Policy::Deny => {
-                            (Failed, "Simulated write denied by policy", None)
-                        }
-                        Scenario::Approval => (
-                            WaitingApproval,
-                            "Allow a simulated file change? No files will be written.",
-                            Some(Kind::Approval),
-                        ),
-                        Scenario::Unknown => (
-                            WaitingInput,
-                            "Unrecognized prompt. Manual terminal unavailable. Cancel this simulation.",
-                            Some(Kind::Unknown),
-                        ),
-                        Scenario::Pause | Scenario::Edit | Scenario::SlowEdit | Scenario::Steps => {
-                            continue;
-                        }
-                        Scenario::RateLimit => (RateLimited, "Retry after 3 seconds", None),
-                        Scenario::Disconnect => (Interrupted, "Session disconnected", None),
-                        Scenario::Crash => (Interrupted, "Mock backend crashed", None),
-                        Scenario::Fail => (Failed, "Simulated check failed", None),
-                        Scenario::Flood => {
-                            let mut tail = std::collections::VecDeque::with_capacity(12);
-                            for n in 0..10000 {
-                                if tail.len() == 12 {
-                                    tail.pop_front();
-                                }
-                                tail.push_back(format!(
-                                    "{} {n}",
-                                    if n % 2 == 0 { "stdout" } else { "stderr" }
-                                ));
-                            }
-                            self.submit_mock_result(
-                                id,
-                                now,
-                                tail.into_iter().collect::<Vec<_>>().join(" · "),
-                            )?;
-                            continue;
-                        }
-                    };
-                    let request = kind.map(|kind| Request {
-                        id: self.state.revision + 1,
-                        kind,
-                        message: message.into(),
-                        options: if matches!(kind, Kind::Single | Kind::Multiple) {
-                            vec![
-                                "Implementation".into(),
-                                "Tests".into(),
-                                "Documentation".into(),
-                            ]
-                        } else {
-                            vec![]
-                        },
-                        created: now,
-                        expires: self.state.tasks[&w.task]
-                            .mock_reply_timeout_seconds
-                            .map(|seconds| now.saturating_add(u64::from(seconds.get()) * 1000)),
-                    });
-                    self.transition(id, now, status, message, request)?;
-                }
-                _ => {}
-            }
+            self.isolated(id, now, |e| e.step_mock(id, now))?;
         }
         // In the same save as the work of the reviewer. Nothing may run later.
         self.record_verdicts(now)?;
         self.schedule(now)
+    }
+
+    fn step_mock(&mut self, id: Id, now: u64) -> Result<()> {
+        use Status::*;
+        let w = self.state.worker(id)?;
+        let elapsed = now.saturating_sub(w.progress.since);
+        match w.status() {
+            Starting => self.transition(id, now, Running, "Mock session started", None)?,
+            RateLimited if elapsed >= 3000 => {
+                self.transition(id, now, Running, "Rate limit cleared", None)?
+            }
+            Running if w.progress.step > 2 => {
+                if elapsed < 1500 {
+                    return Ok(());
+                }
+                self.complete_mock(id, now)?
+            }
+            Running if elapsed >= 1200 => {
+                let (status, message, kind) = match w.scenario {
+                    Scenario::Complete if elapsed < 5000 => return Ok(()),
+                    Scenario::Complete => {
+                        self.complete_mock(id, now)?;
+                        return Ok(());
+                    }
+                    Scenario::Input => (
+                        WaitingInput,
+                        "What should this simulated worker check?",
+                        Some(Kind::Text),
+                    ),
+                    Scenario::Clarification => (
+                        WaitingInput,
+                        "Which requirement should this worker clarify?",
+                        Some(Kind::Clarification),
+                    ),
+                    Scenario::Confirmation => (
+                        WaitingInput,
+                        "Continue the simulation with the current scope?",
+                        Some(Kind::Confirmation),
+                    ),
+                    Scenario::Single => (
+                        WaitingInput,
+                        "Choose one area to review.",
+                        Some(Kind::Single),
+                    ),
+                    Scenario::Multiple => (
+                        WaitingInput,
+                        "Choose the areas to review.",
+                        Some(Kind::Multiple),
+                    ),
+                    Scenario::Authentication => (
+                        WaitingInput,
+                        "Sign-in required. Never paste credentials here. Cancel this simulation and use your provider's login flow.",
+                        Some(Kind::Authentication),
+                    ),
+                    Scenario::Approval if w.config.writes == Policy::Deny => {
+                        (Failed, "Simulated write denied by policy", None)
+                    }
+                    Scenario::Approval => (
+                        WaitingApproval,
+                        "Allow a simulated file change? No files will be written.",
+                        Some(Kind::Approval),
+                    ),
+                    Scenario::Unknown => (
+                        WaitingInput,
+                        "Unrecognized prompt. Manual terminal unavailable. Cancel this simulation.",
+                        Some(Kind::Unknown),
+                    ),
+                    Scenario::Pause | Scenario::Edit | Scenario::SlowEdit | Scenario::Steps => {
+                        return Ok(());
+                    }
+                    Scenario::RateLimit => (RateLimited, "Retry after 3 seconds", None),
+                    Scenario::Disconnect => (Interrupted, "Session disconnected", None),
+                    Scenario::Crash => (Interrupted, "Mock backend crashed", None),
+                    Scenario::Fail => (Failed, "Simulated check failed", None),
+                    Scenario::Flood => {
+                        let mut tail = std::collections::VecDeque::with_capacity(12);
+                        for n in 0..10000 {
+                            if tail.len() == 12 {
+                                tail.pop_front();
+                            }
+                            tail.push_back(format!(
+                                "{} {n}",
+                                if n % 2 == 0 { "stdout" } else { "stderr" }
+                            ));
+                        }
+                        self.submit_mock_result(
+                            id,
+                            now,
+                            tail.into_iter().collect::<Vec<_>>().join(" · "),
+                        )?;
+                        return Ok(());
+                    }
+                };
+                let request = kind.map(|kind| Request {
+                    id: self.state.revision + 1,
+                    kind,
+                    message: message.into(),
+                    options: if matches!(kind, Kind::Single | Kind::Multiple) {
+                        vec![
+                            "Implementation".into(),
+                            "Tests".into(),
+                            "Documentation".into(),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    created: now,
+                    expires: self.state.tasks[&w.task]
+                        .mock_reply_timeout_seconds
+                        .map(|seconds| now.saturating_add(u64::from(seconds.get()) * 1000)),
+                });
+                self.transition(id, now, status, message, request)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn reply(&mut self, paths: &Paths, reply: Reply, now: u64) -> Result<()> {

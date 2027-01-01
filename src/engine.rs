@@ -1827,7 +1827,10 @@ pub struct Journal {
 pub struct Engine {
     pub state: State,
     pub journal: Journal,
-    pub(crate) storage_failed: bool,
+    pub(crate) held: Option<crate::journal::Held>,
+    /// The saved state and event count before the results being absorbed.
+    pub(crate) base: Option<(State, usize)>,
+    pub(crate) problems: BTreeMap<Id, String>,
 }
 impl Engine {
     pub fn record(&mut self, at: u64, change: Change) -> Result<()> {
@@ -2256,84 +2259,87 @@ impl Engine {
             })
             .map(|w| (w.id, w.project))
             .collect();
-        let mut occupied = self.state.occupied();
         for (id, project) in waiting {
-            let w = &self.state.workers[&id];
-            let dependencies = self.state.waits_for(w);
-            let why = if w.hold.is_some() {
-                Some("You paused it".into())
-            } else if let Some(blocker) = self.state.blocker(w) {
-                Some(format!(
-                    "{} #{} stopped before its result was ready. Retry it or cancel this item",
-                    blocker.config.name, blocker.id
-                ))
-            } else if !dependencies.is_empty() {
-                let names = dependencies
-                    .iter()
-                    .map(|w| format!("{} #{}", w.config.name, w.id))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Some(format!("Waiting for the results of {names}"))
-            } else if occupied >= GLOBAL_LIMIT as usize {
-                Some(format!(
-                    "All {GLOBAL_LIMIT} Mandoor worker slots are in use"
-                ))
-            } else {
-                let limit = self.state.project(project)?.limit();
-                (self.state.usage(project).0 >= limit as usize)
-                    .then(|| format!("No free slot in this project (Max Workers · {limit})"))
-            };
-            if let Some(why) = why {
-                if w.progress.reason.as_ref().is_none_or(|r| r.text != why) {
-                    self.record(now, Change::Waiting(id, Reason::new(Author::Rule, why)))?;
-                }
-                continue;
-            }
-            if w.scenario.edits() {
-                // Save where the worktree starts before anything is created.
-                let combined = self.state.tasks[&w.task].combined.as_ref();
-                let workspace = Workspace {
-                    base: match &w.checkpoint {
-                        Some(point) => point.base.clone(),
-                        None => combined.context("Missing repository")?.tip.clone(),
-                    },
-                    head: None,
-                    files: vec![],
-                    merged: false,
-                    unexpected: vec![],
-                    accepted: false,
-                    blocked: None,
-                    place: Place::Open,
-                };
-                self.record(now, Change::Workspace(id, workspace))?;
-            }
-            let w = &self.state.workers[&id];
-            let message = if w.scenario.edits() {
-                "Creating its worktree".to_owned()
-            } else if w.config.adapter == MOCK {
-                "Starting simulation".to_owned()
-            } else {
-                let name = crate::providers::label(&w.config.adapter);
-                format!("Checking {name} CLI and login")
-            };
-            let received = self.state.handoffs(w);
-            let why = if !received.is_empty() {
-                let names: Vec<_> = received
-                    .iter()
-                    .map(|w| format!("{} #{}", w.config.name, w.id))
-                    .collect();
-                format!("The results of {} are available", names.join(", "))
-            } else if w.progress.reason.is_some() {
-                "A slot became free".into()
-            } else {
-                "It waits for no other work and a slot is free".into()
-            };
-            let mut reason = Reason::new(Author::Rule, why);
-            reason.received_from = received.iter().map(|source| source.id).collect();
-            reason.review_commit = self.state.review_tip(w).map(str::to_owned);
-            self.transition_because(id, now, Status::Starting, &message, None, Some(reason))?;
-            occupied += 1;
+            self.isolated(id, now, |e| e.admit(id, project, now))?;
         }
+        Ok(())
+    }
+    /// Start one queued worker, or record why it still waits.
+    fn admit(&mut self, id: Id, project: Id, now: u64) -> Result<()> {
+        let w = &self.state.workers[&id];
+        let dependencies = self.state.waits_for(w);
+        let why = if w.hold.is_some() {
+            Some("You paused it".into())
+        } else if let Some(blocker) = self.state.blocker(w) {
+            Some(format!(
+                "{} #{} stopped before its result was ready. Retry it or cancel this item",
+                blocker.config.name, blocker.id
+            ))
+        } else if !dependencies.is_empty() {
+            let names = dependencies
+                .iter()
+                .map(|w| format!("{} #{}", w.config.name, w.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!("Waiting for the results of {names}"))
+        } else if self.state.occupied() >= GLOBAL_LIMIT as usize {
+            Some(format!(
+                "All {GLOBAL_LIMIT} Mandoor worker slots are in use"
+            ))
+        } else {
+            let limit = self.state.project(project)?.limit();
+            (self.state.usage(project).0 >= limit as usize)
+                .then(|| format!("No free slot in this project (Max Workers · {limit})"))
+        };
+        if let Some(why) = why {
+            if w.progress.reason.as_ref().is_none_or(|r| r.text != why) {
+                self.record(now, Change::Waiting(id, Reason::new(Author::Rule, why)))?;
+            }
+            return Ok(());
+        }
+        if w.scenario.edits() {
+            // Save where the worktree starts before anything is created.
+            let combined = self.state.tasks[&w.task].combined.as_ref();
+            let workspace = Workspace {
+                base: match &w.checkpoint {
+                    Some(point) => point.base.clone(),
+                    None => combined.context("Missing repository")?.tip.clone(),
+                },
+                head: None,
+                files: vec![],
+                merged: false,
+                unexpected: vec![],
+                accepted: false,
+                blocked: None,
+                place: Place::Open,
+            };
+            self.record(now, Change::Workspace(id, workspace))?;
+        }
+        let w = &self.state.workers[&id];
+        let message = if w.scenario.edits() {
+            "Creating its worktree".to_owned()
+        } else if w.config.adapter == MOCK {
+            "Starting simulation".to_owned()
+        } else {
+            let name = crate::providers::label(&w.config.adapter);
+            format!("Checking {name} CLI and login")
+        };
+        let received = self.state.handoffs(w);
+        let why = if !received.is_empty() {
+            let names: Vec<_> = received
+                .iter()
+                .map(|w| format!("{} #{}", w.config.name, w.id))
+                .collect();
+            format!("The results of {} are available", names.join(", "))
+        } else if w.progress.reason.is_some() {
+            "A slot became free".into()
+        } else {
+            "It waits for no other work and a slot is free".into()
+        };
+        let mut reason = Reason::new(Author::Rule, why);
+        reason.received_from = received.iter().map(|source| source.id).collect();
+        reason.review_commit = self.state.review_tip(w).map(str::to_owned);
+        self.transition_because(id, now, Status::Starting, &message, None, Some(reason))?;
         Ok(())
     }
 }

@@ -86,70 +86,69 @@ impl Reviews {
                 .unwrap_or_else(|_| Err(anyhow!("Git check stopped unexpectedly")));
             self.last.insert(task, Instant::now());
             for (id, phase) in probe.checks {
-                let w = engine.state.worker(id)?;
-                let Some(current) = stage(w) else {
-                    // Cancelled or expired while Git was reading the worktree.
-                    continue;
-                };
-                let review = w.review.as_ref().unwrap();
-                let tip = &review.commit;
-                let failure = if engine.state.tasks[&task]
-                    .combined
-                    .as_ref()
-                    .is_none_or(|c| &c.tip != tip)
-                {
-                    Some("A different revision is now selected".to_owned())
-                } else {
-                    result.as_ref().err().map(|err| format!("{err:#}"))
-                };
-                if let Some(error) = failure {
-                    let message = format!(
-                        "Check #{id} needs to run again. Inspect the combined worktree and retry at {tip}. {error}"
-                    );
-                    let reason = Reason::new(
-                        Author::Rule,
-                        "The combined revision could not be verified. Run this check again.",
-                    );
-                    engine.transition_because(
-                        id,
-                        now,
-                        Status::Failed,
-                        &message,
-                        None,
-                        Some(reason),
-                    )?;
-                    continue;
-                }
-                // A probe started before the result arrived cannot verify it.
-                if current != phase {
-                    continue;
-                }
-                match phase {
-                    Stage::Active => {}
-                    Stage::Admission => engine.transition(
-                        id,
-                        now,
-                        Status::Running,
-                        "Checking the combined revision",
-                        None,
-                    )?,
-                    Stage::Submitted => {
-                        let message = review.submitted.clone().unwrap();
-                        let mut reason = Reason::new(
-                            Author::Rule,
-                            "Git confirmed the assigned combined revision before accepting the simulated result",
-                        );
-                        reason.review_commit = Some(tip.clone());
-                        engine.transition_because(
-                            id,
-                            now,
-                            Status::Completed,
-                            &message,
-                            None,
-                            Some(reason),
-                        )?;
-                    }
-                }
+                engine.isolated(id, now, |e| e.reviewed(task, id, phase, &result, now))?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Engine {
+    fn reviewed(
+        &mut self,
+        task: Id,
+        id: Id,
+        phase: Stage,
+        result: &Result<()>,
+        now: u64,
+    ) -> Result<()> {
+        let w = self.state.worker(id)?;
+        let Some(current) = stage(w) else {
+            // Cancelled or expired while Git was reading the worktree.
+            return Ok(());
+        };
+        let review = w.review.as_ref().unwrap();
+        let tip = &review.commit;
+        let failure = if self.state.tasks[&task]
+            .combined
+            .as_ref()
+            .is_none_or(|c| &c.tip != tip)
+        {
+            Some("A different revision is now selected".to_owned())
+        } else {
+            result.as_ref().err().map(|err| format!("{err:#}"))
+        };
+        if let Some(error) = failure {
+            let message = format!(
+                "Check #{id} needs to run again. Inspect the combined worktree and retry at {tip}. {error}"
+            );
+            let reason = Reason::new(
+                Author::Rule,
+                "The combined revision could not be verified. Run this check again.",
+            );
+            self.transition_because(id, now, Status::Failed, &message, None, Some(reason))?;
+            return Ok(());
+        }
+        // A probe started before the result arrived cannot verify it.
+        if current != phase {
+            return Ok(());
+        }
+        match phase {
+            Stage::Active => {}
+            Stage::Admission => self.transition(
+                id,
+                now,
+                Status::Running,
+                "Checking the combined revision",
+                None,
+            )?,
+            Stage::Submitted => {
+                let message = review.submitted.clone().unwrap();
+                let mut reason = Reason::new(
+                    Author::Rule,
+                    "Git confirmed the assigned combined revision before accepting the simulated result",
+                );
+                reason.review_commit = Some(tip.clone());
+                self.transition_because(id, now, Status::Completed, &message, None, Some(reason))?;
             }
         }
         Ok(())

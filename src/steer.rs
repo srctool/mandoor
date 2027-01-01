@@ -428,18 +428,20 @@ impl Engine {
                         _ if now.saturating_sub(d.at) >= RECEIPT => Receipt::Acknowledged,
                         _ => continue,
                     };
-                    steps.push(Change::Delivered {
+                    let step = Change::Delivered {
                         task: task.id,
                         update: update.id,
                         worker: w.id,
                         receipt: next,
-                    });
+                    };
+                    steps.push((w.id, step));
                 }
             }
         }
-        steps
-            .into_iter()
-            .try_for_each(|step| self.record(now, step))
+        for (worker, step) in steps {
+            self.isolated(worker, now, |e| e.record(now, step))?;
+        }
+        Ok(())
     }
     fn held_by(&self, task: Id, worker: Option<Id>, held: bool) -> Result<Vec<Id>> {
         let found = self.state.tasks.get(&task).context("Task not found")?;
@@ -502,9 +504,10 @@ impl Engine {
             .filter(|w| w.hold.is_some_and(|h| !h.confirmed) && !working(w.task, w.id))
             .map(|w| w.id)
             .collect();
-        stopped
-            .into_iter()
-            .try_for_each(|id| self.record(now, Change::Paused(id)))
+        for id in stopped {
+            self.isolated(id, now, |e| e.record(now, Change::Paused(id)))?;
+        }
+        Ok(())
     }
     /// After a restart nobody can tell whether a sent update arrived.
     pub(crate) fn lose_receipts(&mut self, now: u64) -> Result<()> {

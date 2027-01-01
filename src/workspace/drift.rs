@@ -75,7 +75,7 @@ impl Drift {
             files.retain(|file| !w.off_track.contains(file));
             files.truncate(MAX_FILES - w.off_track.len().min(MAX_FILES));
             if watched(w) && !files.is_empty() {
-                engine.record(now, Change::OffTrack(id, files))?;
+                engine.isolated(id, now, |e| e.record(now, Change::OffTrack(id, files)))?;
             }
         }
         Ok(())

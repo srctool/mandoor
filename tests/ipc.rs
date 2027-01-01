@@ -1746,7 +1746,7 @@ fn queued_plan_keeps_one_proposer_across_review_switch_and_restart() {
 
 #[test]
 fn incomplete_clients_and_lost_acknowledgements_do_not_stall_workers() {
-    use mandoor::{paths::APP_ID, platform::UnixStream, timeline::Outcome};
+    use mandoor::{platform::UnixStream, timeline::Outcome};
     use std::io::Write;
     let (_dir, paths, first, _root, id) = setup();
     let task = ask(
@@ -1792,14 +1792,15 @@ fn incomplete_clients_and_lost_acknowledgements_do_not_stall_workers() {
     let other = reply(2, Answer::Decision(false));
     // A partial approval is never a decision, even when a client disconnects.
     let mut partial = UnixStream::connect(paths.socket()).unwrap();
-    let frame = serde_json::to_vec(&(APP_ID, Action::Reply(other.clone()))).unwrap();
+    let frame = runtime::frame(&Action::Reply(other.clone())).unwrap();
     partial.write_all(&frame[..frame.len() - 1]).unwrap();
     partial.shutdown(std::net::Shutdown::Write).unwrap();
     // Keep the read halves alive until the server has accepted both writes.
     // Neither client reads its response. Only the journal establishes delivery.
     let unread = [&text, &approval].map(|r| {
         let mut socket = UnixStream::connect(paths.socket()).unwrap();
-        serde_json::to_writer(&mut socket, &(APP_ID, Action::Reply(r.clone()))).unwrap();
+        let frame = runtime::frame(&Action::Reply(r.clone())).unwrap();
+        socket.write_all(&frame).unwrap();
         socket.shutdown(std::net::Shutdown::Write).unwrap();
         socket
     });
@@ -3360,4 +3361,181 @@ fn sound_choices_survive_a_restart_and_leave_other_settings_alone() {
             .unwrap()
             .contains("sounds")
     );
+}
+
+#[test]
+fn another_build_gets_a_clear_answer_and_may_only_replace_an_idle_runtime() {
+    use mandoor::platform::UnixStream;
+    use std::io::{Read, Write};
+    let (_dir, paths, mut service, _, project) = setup();
+    let exchange = |bytes: &[u8]| -> serde_json::Value {
+        let mut socket = UnixStream::connect(paths.socket()).unwrap();
+        socket.write_all(bytes).unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = vec![];
+        socket.read_to_end(&mut reply).unwrap();
+        serde_json::from_slice(&reply).unwrap()
+    };
+    let app = mandoor::paths::APP_ID;
+    let other = |action: &str| {
+        let text = format!(r#"{{"app":"{app}","protocol":999,"action":{action},"later":1}}"#);
+        exchange(text.as_bytes())
+    };
+    let refused = |reply: &serde_json::Value, why: &str| {
+        assert_eq!(reply["protocol"], runtime::PROTOCOL);
+        assert_eq!(reply["build"], env!("CARGO_PKG_VERSION"));
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(why), "{error}");
+        assert!(reply["view"].is_null());
+    };
+    refused(&other("\"Get\""), "another version");
+    refused(&other(r#"{"Cancel":1}"#), "another version");
+    // The frame of the first builds, a command nobody knows, and another app.
+    refused(
+        &exchange(format!(r#"["{app}","Get"]"#).as_bytes()),
+        "did not understand",
+    );
+    let protocol = runtime::PROTOCOL;
+    let same = |app: &str| {
+        let text = format!(r#"{{"app":"{app}","protocol":{protocol},"action":"Later"}}"#);
+        exchange(text.as_bytes())
+    };
+    refused(&same(app), "did not understand");
+    refused(&same("other"), "identity");
+
+    let task = ask(&paths, Action::Launch(draft(project, [Scenario::Input])))
+        .saved
+        .unwrap();
+    assert!(
+        other("\"ExitIfIdle\"")["error"]
+            .as_str()
+            .unwrap()
+            .contains("outstanding")
+    );
+    assert!(service.0.try_wait().unwrap().is_none());
+    ask(&paths, Action::Cancel(task));
+    assert!(other("\"ExitIfIdle\"")["error"].is_null());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while service.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A stand-in for a runtime of another version.
+#[test]
+fn a_window_never_takes_over_busy_or_newer_runtimes() {
+    use mandoor::platform::UnixListener;
+    use std::io::{Read, Write};
+    #[cfg(target_os = "macos")]
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let dir = tempfile::tempdir().unwrap();
+    for (protocol, busy, commands, message) in [
+        (0, true, vec!["Get", "ExitIfIdle"], "open work"),
+        (999, false, vec!["Get"], "newer than this window"),
+    ] {
+        let paths = mandoor::paths::Paths(dir.path().join(protocol.to_string()));
+        paths.prepare().unwrap();
+        let _lock = runtime::runtime_lock(&paths).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let expected = commands.len();
+        let served = thread::spawn(move || {
+            (0..expected)
+                .map(|_| {
+                    let (mut client, _) = listener.accept().unwrap();
+                    let mut text = String::new();
+                    client.read_to_string(&mut text).unwrap();
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let action = frame["action"].as_str().unwrap().to_owned();
+                    let error = if busy || action == "Get" {
+                        r#""No""#
+                    } else {
+                        "null"
+                    };
+                    let reply =
+                        format!(r#"{{"protocol":{protocol},"build":"7.7.7","error":{error}}}"#);
+                    client.write_all(reply.as_bytes()).unwrap();
+                    action
+                })
+                .collect::<Vec<_>>()
+        });
+        let err = runtime::connect(&paths).unwrap_err().to_string();
+        assert!(err.contains("7.7.7") && err.contains(message), "{err}");
+        assert_eq!(served.join().unwrap(), commands);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_full_disk_keeps_the_runtime_and_the_answer_of_a_finished_agent() {
+    use mandoor::config::{CODEX, Policy};
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, paths, mut service, root, project) = setup();
+    let exe = fixture_cli(&dir);
+    fs::write(root.join("notes.md"), "Reference example").unwrap();
+    let mut p = ask(&paths, Action::Get).view.unwrap().state.projects[&project].clone();
+    p.context = "Scoped context".into();
+    p.references.push("notes.md".into());
+    ask(&paths, Action::Save(p));
+    ask(&paths, Action::ConfigureCodex(Some(exe.clone())));
+    let waiting = ask(&paths, Action::Launch(draft(project, [Scenario::Input])))
+        .saved
+        .unwrap();
+    let mut d = draft(project, [Scenario::Complete]);
+    d.mode = RunMode::Ask;
+    d.work[0].assignment.agent = Some(CODEX.into());
+    d.work[0].assignment.model = Some("fixture".into());
+    d.work[0].assignment.writes = Policy::Deny;
+    let token = ask(&paths, Action::ReadOnly(d)).review_id.unwrap();
+    let asked = ask(&paths, Action::LaunchReviewed(token)).saved.unwrap();
+    let until = |what: &str, ready: &dyn Fn(&runtime::Response, &State) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let mut reply = ask(&paths, Action::Get);
+            let state = reply.view.take().unwrap().state;
+            if ready(&reply, &state) {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "Timed out: {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let worker = |s: &State, task: Id| s.workers[&s.tasks[&task].workers[0]].clone();
+    let before = until("both started", &|_, s| {
+        worker(s, asked).backend_session.is_some()
+            && worker(s, asked).progress.message == "Interim result"
+            && worker(s, waiting).status() == Status::WaitingInput
+    });
+    let folder = paths.state().parent().unwrap().to_owned();
+    let access = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    let saved = fs::read(paths.state()).unwrap();
+    access(0o500);
+    let during = until("the problem is shown", &|r, _| r.storage.is_some());
+    // The agent ends meanwhile. Nothing unsaved is shown as finished.
+    thread::sleep(Duration::from_secs(2));
+    assert!(service.0.try_wait().unwrap().is_none());
+    assert_eq!(during.revision, before.revision);
+    for action in [Action::Cancel(waiting), Action::ExitIfIdle] {
+        assert!(runtime::send(&paths, &action).unwrap().error.is_some());
+    }
+    assert_eq!(fs::read(paths.state()).unwrap(), saved);
+    access(0o700);
+    let after = until("the answer arrives", &|r, s| {
+        r.storage.is_none() && worker(s, asked).status() == Status::Completed
+    });
+    assert_eq!(worker(&after, asked).progress.message, "Final result");
+    let question = worker(&after, waiting);
+    assert_eq!(question.status(), Status::WaitingInput);
+    assert_eq!(
+        question.progress.request,
+        worker(&before, waiting).progress.request
+    );
+    assert_eq!(
+        fs::read_to_string(exe.with_extension("runs")).unwrap(),
+        "run\n"
+    );
+    ask(&paths, Action::Cancel(waiting));
+    let journal = Engine::load(&paths).unwrap();
+    assert!(journal.state.idle());
 }

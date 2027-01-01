@@ -550,6 +550,7 @@ struct Ui {
     view: View,
     page: Page,
     connected: bool,
+    storage: Option<String>,
     health: std::collections::BTreeMap<Id, mandoor::codex::Health>,
     history: std::collections::BTreeMap<Id, String>,
     rendered: bool,
@@ -822,7 +823,10 @@ impl Ui {
                                     v.error = None;
                                 }
                                 v.connected = true;
-                                let changed = v.health != res.health || v.history != res.history;
+                                let changed = v.health != res.health
+                                    || v.history != res.history
+                                    || v.storage != res.storage;
+                                v.storage = res.storage;
                                 v.history = res.history;
                                 v.health = res.health;
                                 if let Some(offer) = res.restart.take() {
@@ -1042,6 +1046,7 @@ impl Ui {
             view: View::default(),
             page: Page::Dashboard,
             connected: false,
+            storage: None,
             health: Default::default(),
             history: Default::default(),
             rendered: false,
@@ -1623,6 +1628,11 @@ impl Render for Ui {
         );
         for error in [&self.view.warning, &self.error].into_iter().flatten() {
             body = body.child(div().text_color(t.danger).child(error.clone()));
+        }
+        if let Some(why) = &self.storage {
+            body = body.child(div().text_color(t.danger).child(format!(
+                "Mandoor cannot save its work. Free some disk space or check access to its data folder. Running agents continue and their results are kept, but nothing new starts. {why}"
+            )));
         }
         body = body.when_some(repair, |body, link| body.child(row().child(link)));
         let quiet = self.health.values().filter(|v| v.warning).count();

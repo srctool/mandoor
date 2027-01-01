@@ -13,10 +13,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufReader, Read, Write},
+    io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::mpsc,
@@ -25,6 +26,13 @@ use std::{
 };
 
 const HISTORY_RETRY: Duration = Duration::from_secs(5);
+const STORAGE_RETRY: Duration = Duration::from_secs(1);
+
+/// Raise this whenever a command, a response or the state inside it changes.
+/// The window and the runtime are separate processes, so after an update they
+/// can come from different builds. `tests/formats.rs` fails until both agree.
+pub const PROTOCOL: u32 = 1;
+const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -167,6 +175,13 @@ pub struct View {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default)]
+    pub protocol: u32,
+    #[serde(default)]
+    pub build: String,
+    /// Why finished work is waiting to be saved. Nothing new starts meanwhile.
+    #[serde(default)]
+    pub storage: Option<String>,
+    #[serde(default)]
     pub heartbeat_ms: u64,
     #[serde(default)]
     pub health: BTreeMap<Id, crate::codex::Health>,
@@ -242,6 +257,8 @@ struct Service {
     warning: Option<String>,
     generation: u64,
     history: BTreeMap<Id, (Instant, String)>,
+    /// The last attempt to save work that is held in memory.
+    save: Instant,
 }
 impl Service {
     fn open(paths: Paths) -> Result<Self> {
@@ -265,6 +282,7 @@ impl Service {
             warning: None,
             generation: now(),
             history: BTreeMap::new(),
+            save: Instant::now(),
         };
         service.reload();
         if let Err(err) = crate::attachments::clean(&service.paths, &service.engine.state) {
@@ -350,12 +368,65 @@ impl Service {
         if saved.is_empty() {
             return Ok(());
         }
-        self.engine.commit(&self.paths, |engine| {
+        let projects: Vec<_> = saved.iter().map(|id| state.tasks[id].project).collect();
+        let result = self.engine.commit(&self.paths, |engine| {
             for id in saved {
                 engine.record(now(), Change::HistorySaved(id))?;
             }
             Ok(())
-        })
+        });
+        // The summaries exist. The next attempt finds the same files.
+        if let Err(err) = result {
+            let error = format!("{err:#}");
+            for id in projects {
+                self.history.insert(id, (Instant::now(), error.clone()));
+            }
+        }
+        Ok(())
+    }
+    /// One turn of the scheduler. Returns whether any work is left.
+    fn advance(&mut self) -> Result<bool> {
+        if self.engine.unsaved().is_some() {
+            if self.save.elapsed() < STORAGE_RETRY {
+                return Ok(true);
+            }
+            self.save = Instant::now();
+            if self.engine.save_held(&self.paths).is_err() {
+                return Ok(true);
+            }
+            eprintln!("The journal was saved again");
+            self.saved();
+        }
+        self.save_history()?;
+        if self.engine.state.idle() {
+            // A summary may have left the journal unconfirmed.
+            return Ok(self.engine.unsaved().is_some());
+        }
+        let result = self.engine.absorb(&self.paths, |engine| {
+            let at = now();
+            self.pool.poll(engine, &self.paths, at)?;
+            self.workspaces.collect(engine, at)?;
+            let pool = &self.workspaces;
+            engine.confirm_kills(at, |task, id| pool.working(task, id))?;
+            engine.confirm_pauses(at, |task, id| pool.working(task, id))?;
+            engine.tick(at)
+        });
+        match result {
+            Ok(()) => self.saved(),
+            // Workers may have ended by now and cannot report it again. Keep
+            // their results, and let nothing else happen before they are saved.
+            Err(err) if self.engine.unsaved().is_some() => {
+                eprintln!("Cannot save the journal: {err:#}");
+                self.save = Instant::now();
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(true)
+    }
+    /// Only saved state may cause effects outside the runtime.
+    fn saved(&mut self) {
+        self.pool.committed();
+        self.workspaces.start(&self.engine.state, &self.paths);
     }
     fn cli(&self) -> Result<Binary> {
         let (_, settings) = Settings::load(&self.paths)?.context("Select a coordinator first")?;
@@ -632,7 +703,7 @@ impl Service {
             }
             Action::ExitIfIdle => {
                 ensure!(
-                    self.engine.state.idle(),
+                    self.engine.state.idle() && self.engine.unsaved().is_none(),
                     "Finish or cancel all outstanding work before updating."
                 );
                 self.exiting = true;
@@ -961,6 +1032,77 @@ fn timeout(stream: &UnixStream) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     Ok(())
 }
+/// The outer form of every command. It never changes, so that two builds can
+/// always tell each other why they cannot work together.
+#[derive(Serialize, Deserialize)]
+struct Frame {
+    app: String,
+    protocol: u32,
+    action: Box<RawValue>,
+}
+/// The part of a response that every build can read.
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    #[serde(default)]
+    protocol: u32,
+    #[serde(default)]
+    build: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+/// The runtime belongs to another version of Mandoor.
+#[derive(Debug)]
+pub struct OtherBuild {
+    pub protocol: u32,
+    pub build: String,
+}
+impl std::error::Error for OtherBuild {}
+impl std::fmt::Display for OtherBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let build = &self.build;
+        if self.protocol > PROTOCOL {
+            write!(
+                f,
+                "Mandoor {build} is running in the background and is newer than this window ({BUILD}). Open the newer version."
+            )
+        } else {
+            write!(
+                f,
+                "Mandoor {build} is still running in the background with open work. This version ({BUILD}) takes over once that work has ended. Open Mandoor {build} to answer or cancel it."
+            )
+        }
+    }
+}
+
+/// One complete command, as it travels to the runtime.
+pub fn frame(action: &Action) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&Frame {
+        app: APP_ID.into(),
+        protocol: PROTOCOL,
+        action: to_raw_value(action)?,
+    })?;
+    ensure!(bytes.len() < MAX_COMMAND, "Command exceeds 4 MiB");
+    Ok(bytes)
+}
+/// Any build may ask an idle runtime to make room for it.
+fn read_frame(bytes: &[u8]) -> Result<Action, String> {
+    let unknown = |err: serde_json::Error| {
+        eprintln!("Unreadable command: {err}");
+        "The runtime did not understand this command. Quit Mandoor and open it again.".to_owned()
+    };
+    let frame: Frame = serde_json::from_slice(bytes).map_err(unknown)?;
+    if frame.app != APP_ID {
+        return Err("Wrong application identity".into());
+    }
+    let action = frame.action.get();
+    if frame.protocol != PROTOCOL && serde_json::from_str(action).ok() != Some("ExitIfIdle") {
+        return Err(format!(
+            "This runtime belongs to Mandoor {BUILD} and cannot work with another version."
+        ));
+    }
+    serde_json::from_str(action).map_err(unknown)
+}
+
 // Slow, incomplete requests and clients that stop reading must not block
 // adapter polling, deadlines or other clients. Only the service thread can
 // apply a command, in the order that complete requests arrive.
@@ -990,9 +1132,18 @@ fn exchange(mut stream: UnixStream, commands: mpsc::SyncSender<Incoming>) -> Res
         ensure!(bytes.len() + count < MAX_COMMAND, "Command exceeds 4 MiB");
         bytes.extend_from_slice(&buffer[..count]);
     }
-    let (flavor, action): (String, Action) = serde_json::from_slice(&bytes)?;
+    let action = match read_frame(&bytes) {
+        Ok(action) => action,
+        Err(error) => {
+            let refusal = Hello {
+                protocol: PROTOCOL,
+                build: BUILD.into(),
+                error: Some(error),
+            };
+            return Ok(serde_json::to_writer(&mut stream, &refusal)?);
+        }
+    };
     drop(bytes);
-    ensure!(flavor == APP_ID, "Wrong application identity");
     let (reply, result) = mpsc::sync_channel(1);
     commands
         .send(Incoming {
@@ -1016,9 +1167,12 @@ fn respond(service: &mut Service, action: Action) -> Response {
     // Even an unchanged revision carries liveness data. Avoid a full
     // snapshot and a journal write for every health check.
     response.heartbeat_ms = now();
+    response.protocol = PROTOCOL;
+    response.build = BUILD.into();
     response.health = service
         .pool
         .health(&service.engine.state, service.idle_warning_seconds);
+    response.storage = service.engine.unsaved().map(str::to_owned);
     response.history = service
         .history
         .iter()
@@ -1059,6 +1213,7 @@ pub fn serve(paths: Paths) -> Result<()> {
     listener.set_nonblocking(true)?;
     let mut contact = Instant::now();
     let mut last_tick = Instant::now();
+    let mut trouble = None;
     let (commands, ready) = mpsc::sync_channel(MAX_CLIENTS);
     let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
     loop {
@@ -1081,7 +1236,15 @@ pub fn serve(paths: Paths) -> Result<()> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
+            // One failed connection, or too many open files, must not end the
+            // work of every project. Log a lasting problem once.
+            Err(e) => {
+                let kind = Some(e.kind());
+                if trouble != kind {
+                    eprintln!("Cannot accept a client: {e}");
+                    trouble = kind;
+                }
+            }
         }
         if let Ok(incoming) = ready.recv_timeout(Duration::from_millis(25)) {
             let response = respond(&mut service, incoming.action);
@@ -1099,23 +1262,7 @@ pub fn serve(paths: Paths) -> Result<()> {
         }
         if last_tick.elapsed() >= Duration::from_millis(200) {
             last_tick = Instant::now();
-            service.save_history()?;
-            let active = !service.engine.state.idle();
-            if active {
-                service.engine.commit(&service.paths, |engine| {
-                    let at = now();
-                    service.pool.poll(engine, &service.paths, at)?;
-                    service.workspaces.collect(engine, at)?;
-                    let pool = &service.workspaces;
-                    engine.confirm_kills(at, |task, id| pool.working(task, id))?;
-                    engine.confirm_pauses(at, |task, id| pool.working(task, id))?;
-                    engine.tick(at)
-                })?;
-                service.pool.committed();
-                service
-                    .workspaces
-                    .start(&service.engine.state, &service.paths);
-            } else if contact.elapsed() >= Duration::from_secs(20) {
+            if !service.advance()? && contact.elapsed() >= Duration::from_secs(20) {
                 break;
             }
         }
@@ -1123,18 +1270,58 @@ pub fn serve(paths: Paths) -> Result<()> {
     Ok(())
 }
 
-pub fn send(paths: &Paths, action: &Action) -> Result<Response> {
+fn exchange_frame(paths: &Paths, action: &Action) -> Result<Vec<u8>> {
     let mut conn = UnixStream::connect(paths.socket())?;
     timeout(&conn)?;
-    let bytes = serde_json::to_vec(&(APP_ID, action))?;
-    ensure!(bytes.len() < MAX_COMMAND, "Command exceeds 4 MiB");
-    conn.write_all(&bytes)?;
+    conn.write_all(&frame(action)?)?;
     conn.shutdown(std::net::Shutdown::Write)?;
-    Ok(serde_json::from_reader(BufReader::new(conn))?)
+    let mut reply = Vec::new();
+    conn.read_to_end(&mut reply)?;
+    ensure!(!reply.is_empty(), "The runtime closed the connection");
+    Ok(reply)
+}
+pub fn send(paths: &Paths, action: &Action) -> Result<Response> {
+    let reply = exchange_frame(paths, action)?;
+    let response = serde_json::from_slice::<Response>(&reply);
+    if let Ok(response) = response
+        && response.protocol == PROTOCOL
+    {
+        return Ok(response);
+    }
+    let Hello {
+        protocol, build, ..
+    } = serde_json::from_slice(&reply)?;
+    ensure!(
+        protocol != PROTOCOL,
+        "The runtime sent an unreadable response. Quit Mandoor and open it again."
+    );
+    Err(OtherBuild { protocol, build }.into())
+}
+/// Take over from an older runtime, but only when it has nothing left to do.
+fn replace(paths: &Paths, old: OtherBuild) -> Result<()> {
+    if old.protocol > PROTOCOL {
+        return Err(old.into());
+    }
+    let reply: Hello = serde_json::from_slice(&exchange_frame(paths, &Action::ExitIfIdle)?)?;
+    if reply.error.is_some() {
+        return Err(old.into());
+    }
+    for _ in 0..40 {
+        if runtime_lock(paths).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    bail!("Mandoor {} did not stop in time. Try again.", old.build)
 }
 pub fn connect(paths: &Paths) -> Result<Response> {
-    if let Ok(response) = send(paths, &Action::Get) {
-        return Ok(response);
+    match send(paths, &Action::Get) {
+        Ok(response) => return Ok(response),
+        Err(err) => {
+            if let Ok(old) = err.downcast::<OtherBuild>() {
+                replace(paths, old)?;
+            }
+        }
     }
     paths.prepare()?;
     let log_path = paths.0.join("logs/runtime.log");
@@ -1164,5 +1351,9 @@ pub fn connect(paths: &Paths) -> Result<Response> {
     }
     // Surface recovery errors to the UI without attempting repairs.
     Engine::load(paths)?;
+    ensure!(
+        runtime_lock(paths).is_ok(),
+        "Another Mandoor runtime is active but does not answer. If you just updated, finish the work in the earlier version first."
+    );
     bail!("Cannot connect to runtime. Check {}", log_path.display())
 }
