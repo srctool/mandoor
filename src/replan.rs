@@ -1,7 +1,7 @@
 //! Changes the plan of a running task. Only work that has not started can
 //! change or go away, and new work follows the rules of a new task, so no worker keeps going on instructions that no longer hold.
 use crate::{
-    config::{Assignment, Coordinator, MOCK, Policy, Resolved},
+    config::{Assignment, Coordinator, Policy, Resolved},
     criteria::Criterion,
     engine::*,
 };
@@ -49,7 +49,7 @@ pub struct Review {
 impl State {
     pub fn can_replan(&self, w: &Worker) -> bool {
         w.status() == Status::Queued
-            && w.config.adapter == MOCK
+            && w.config.can().replan
             && w.killed.is_none()
             && w.replaced_by.is_none()
             && w.assignment.is_some()
@@ -65,7 +65,7 @@ impl State {
         task.mode == RunMode::Task
             && task.decision.is_none()
             && self.members(task).any(|w| !w.status().terminal())
-            && self.members(task).all(|w| w.config.adapter == MOCK)
+            && self.members(task).all(|w| w.config.can().replan)
     }
     /// The plan as it stands, for the editor.
     pub fn plan(&self, task: &Task) -> Plan {
@@ -350,7 +350,7 @@ impl State {
             let scenario = old.map_or(Scenario::Complete, |w| w.scenario);
             crate::preflight::verify(&config, task.mode, scenario)?;
             ensure!(
-                config.adapter == MOCK,
+                config.can().replan,
                 "{} can only join a new task, where you review its prompt",
                 config.name
             );

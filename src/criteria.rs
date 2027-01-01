@@ -1,9 +1,6 @@
 //! What must be true at the end, who delivers it and who checks it. The
 //! runtime refuses to start while an answer to one of these is missing.
-use crate::{
-    config::{Coordinator, MOCK},
-    engine::*,
-};
+use crate::{config::Coordinator, engine::*};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -211,7 +208,7 @@ impl State {
     }
     /// Work that may run again because of a rejected result.
     fn can_redo(&self, w: &Worker) -> bool {
-        w.config.adapter == MOCK
+        w.config.can().retry
             && w.replaced_by.is_none()
             && w.killed.is_none()
             && w.assignment.is_some()
@@ -361,7 +358,7 @@ impl Engine {
                     continue;
                 };
                 let failed = w.status() == Status::Failed && w.scenario == Scenario::Fail;
-                if w.config.adapter != MOCK
+                if !w.config.can().checks
                     || !(w.done() || failed)
                     || !owner.done()
                     || self.state.verdict(task, n).is_some()

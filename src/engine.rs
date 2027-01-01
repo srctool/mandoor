@@ -325,7 +325,11 @@ impl ReplyRecord {
             .as_ref()
             .context("Missing pending request")?;
         ensure!(
-            w.config.adapter == MOCK && self.session == w.session && self.request == r.id,
+            match r.kind {
+                Kind::Approval => w.config.can().approvals,
+                _ => w.config.can().input,
+            } && self.session == w.session
+                && self.request == r.id,
             "Reply belongs to a different request or session"
         );
         ensure!(
@@ -612,7 +616,7 @@ impl Worker {
     }
     /// A provider has confirmed it cannot do this work. The CLI has stopped.
     pub fn quota_blocked(&self) -> bool {
-        self.config.adapter == CODEX
+        self.config.can().quota
             && self.status() == Status::WaitingInput
             && self
                 .progress
@@ -650,9 +654,9 @@ impl Worker {
         self.status().terminal() && !self.done() && !self.merging() && !self.needs_consent()
     }
     pub fn can_cancel(&self) -> bool {
-        match self.config.adapter.as_str() {
-            MOCK => !self.status().terminal(),
-            adapter if crate::providers::external(adapter) => {
+        match self.config.can() {
+            can if can.simulated => !self.status().terminal(),
+            can if can.cancel => {
                 self.quota_blocked()
                     || matches!(
                         self.status(),
@@ -884,7 +888,7 @@ impl State {
         self.tasks.values().all(|t| self.settled(t)) && crate::workspace::jobs(self).is_empty()
     }
     pub fn can_resume(&self, worker: &Worker) -> bool {
-        worker.config.adapter == MOCK
+        worker.config.can().resume
             && worker.hold.is_none()
             && !self.unconfirmed.contains_key(&worker.id)
             && (worker.status() == Status::Interrupted
@@ -917,7 +921,7 @@ impl State {
     pub fn review_tip(&self, w: &Worker) -> Option<&str> {
         let task = self.tasks.get(&w.task)?;
         let combined = task.combined.as_ref()?;
-        if w.config.adapter != MOCK || w.config.writes != Policy::Deny {
+        if !w.config.can().checks || w.config.writes != Policy::Deny {
             return None;
         }
         let mut sources = std::collections::BTreeSet::new();
@@ -986,7 +990,7 @@ impl State {
             && worker.replaced_by.is_none()
             && !worker.dropped
             && worker.killed.is_none()
-            && worker.config.adapter == MOCK
+            && worker.config.can().retry
             && self.projects.contains_key(&worker.project)
             && self.tasks.get(&worker.task).is_some_and(|task| {
                 task.mode == RunMode::Task && task.decision.is_none() && task.workers.len() < 100
@@ -1003,7 +1007,7 @@ impl State {
     }
     pub fn can_switch(&self, w: &Worker) -> bool {
         w.replaced_by.is_none()
-            && w.config.adapter == CODEX
+            && w.config.can().quota
             && (w.quota_blocked() || w.status() == Status::Queued)
             && w.assignment.is_some()
             && self
@@ -1250,13 +1254,12 @@ impl State {
                             && (!w.scenario.edits()
                                 || (task.combined.is_some()
                                     && task.mode == RunMode::Task
-                                    && w.config.adapter == MOCK
+                                    && w.config.can().edits
                                     && w.config.writes == Policy::Allow))
                             && (levels[index] == 0 || task.mode == RunMode::Task)
                             && (w.stage > 0 || w.after.len() == order[index].len())
                             && (!task.mode.read_only()
-                                || (w.config.writes == Policy::Deny
-                                    && (external || w.config.adapter == MOCK)))
+                                || (w.config.writes == Policy::Deny && w.config.can().runs))
                             && w.id == task.id * 100 + index as Id
                             && w.session == w.id
                             && w.backend_session.is_none()
@@ -1361,7 +1364,7 @@ impl State {
                     && p.acknowledged;
                 ensure!(
                     ((w.status().accepts(p.status)
-                        || (w.config.adapter == CODEX
+                        || (w.config.can().quota
                             && matches!(w.status(), Status::Starting | Status::Queued)
                             && p.request.as_ref().is_some_and(|r| r.kind == Kind::Quota)))
                         && !p.acknowledged
@@ -1380,7 +1383,7 @@ impl State {
                                     Kind::Approval => p.status == Status::WaitingApproval,
                                     Kind::Quota =>
                                         p.status == Status::WaitingInput
-                                            && w.config.adapter == CODEX
+                                            && w.config.can().quota
                                             && matches!(
                                                 w.status(),
                                                 Status::Running | Status::Starting | Status::Queued
@@ -1467,7 +1470,7 @@ impl State {
                 ensure!(
                     w.session == key.session
                         && w.status() == Status::WaitingApproval
-                        && w.config.adapter == MOCK
+                        && w.config.can().approvals
                         && w.config.writes != Policy::Deny,
                     "Approval does not match an eligible session"
                 );
@@ -1999,7 +2002,7 @@ impl Engine {
         let configs = self.resolve(c, &draft, &pins.installations())?;
         if let Some(external) = configs
             .iter()
-            .find(|r| r.adapter != MOCK && !(expected.is_some() && pins.covers(&r.adapter)))
+            .find(|r| !r.can().simulated && !(expected.is_some() && pins.covers(&r.adapter)))
         {
             bail!(
                 "Review the prompt and resolved context before sending to {}",
@@ -2214,9 +2217,7 @@ impl Engine {
             .workers
             .values()
             .filter(|w| {
-                w.config.adapter == CODEX
-                    && w.status() == Status::Queued
-                    && &w.config.account == account
+                w.config.can().quota && w.status() == Status::Queued && &w.config.account == account
             })
             .map(|w| w.id)
             .collect();
@@ -2253,10 +2254,7 @@ impl Engine {
             .state
             .workers
             .values()
-            .filter(|w| {
-                w.status() == Status::Queued
-                    && (w.config.adapter == MOCK || crate::providers::external(&w.config.adapter))
-            })
+            .filter(|w| w.status() == Status::Queued && w.config.can().runs)
             .map(|w| (w.id, w.project))
             .collect();
         for (id, project) in waiting {
@@ -2318,7 +2316,7 @@ impl Engine {
         let w = &self.state.workers[&id];
         let message = if w.scenario.edits() {
             "Creating its worktree".to_owned()
-        } else if w.config.adapter == MOCK {
+        } else if w.config.can().simulated {
             "Starting simulation".to_owned()
         } else {
             let name = crate::providers::label(&w.config.adapter);

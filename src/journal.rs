@@ -172,7 +172,7 @@ impl Engine {
                 // admit them, after which the pinned CLI is checked again.
                 continue;
             }
-            if w.config.adapter != MOCK {
+            if !w.config.can().simulated {
                 if w.status() != Status::Interrupted {
                     unknown.push(w.id);
                 }

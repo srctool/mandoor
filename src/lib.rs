@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod adapter;
 pub mod attachments;
 pub mod checkout;
 pub mod codex;

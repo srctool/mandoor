@@ -2,7 +2,7 @@
 //! stops, so a restart continues it. A worker counts as killed only after its
 //! process, Git work and merge have ended.
 use crate::{
-    config::{Assignment, Coordinator, MOCK, Resolved},
+    config::{Assignment, Coordinator, Resolved},
     engine::*,
     providers,
 };
@@ -86,7 +86,7 @@ impl Worker {
             && match self.killed {
                 None => true,
                 // Try again. An external attempt is verified through its process.
-                Some(_) => self.status() == Status::Interrupted && self.config.adapter == MOCK,
+                Some(_) => self.status() == Status::Interrupted && self.config.can().simulated,
             }
     }
     /// Replaces the status label once the user killed this worker.
@@ -106,7 +106,7 @@ impl State {
         w.killed.is_some()
             && w.status() == Status::Cancelled
             && w.replaced_by.is_none()
-            && w.config.adapter == MOCK
+            && w.config.can().retry
             && w.assignment.is_some()
             && self.projects.contains_key(&w.project)
             && self.tasks.get(&w.task).is_some_and(|task| {
@@ -268,7 +268,7 @@ impl Engine {
             .filter(|w| {
                 w.killed.is_some()
                     && w.status() == Status::Stopping
-                    && w.config.adapter == MOCK
+                    && w.config.can().simulated
                     && !self.state.undoing(w)
                     && !working(w.task, w.id)
             })
