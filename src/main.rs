@@ -35,6 +35,16 @@ fn main() -> Result<()> {
             }
         }
         Some("--runtime") => runtime::serve(paths)?,
+        Some("--merge-check") => {
+            let mut ids = std::env::args().skip(2);
+            let mut next = || {
+                ids.next()
+                    .ok_or_else(|| anyhow::anyhow!("Missing merge ID"))?
+                    .parse::<u64>()
+                    .map_err(anyhow::Error::from)
+            };
+            mandoor::workspace::check_merge(&paths, next()?, next()?)?;
+        }
         Some("--status") => {
             let view = runtime::connect(&paths)?.view.unwrap();
             println!(
@@ -61,6 +71,31 @@ fn main() -> Result<()> {
             mandoor::codex::inspect(&cli)?;
             println!("{NAME} · Codex CLI flags and login checked locally. No prompt sent.");
         }
+        Some("--check-provider") => {
+            use mandoor::providers::{Installation, Provider};
+            let mut args = std::env::args_os().skip(2);
+            let name = args.next().unwrap_or_default();
+            let provider = Provider::ALL
+                .into_iter()
+                .find(|p| p.id() == name)
+                .ok_or_else(|| anyhow::anyhow!("Choose claude or hermes"))?;
+            let path = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Supply a trusted absolute CLI path"))?
+                .into();
+            anyhow::ensure!(
+                args.next().is_none(),
+                "Expected a provider and executable path only"
+            );
+            let version = provider.inspect(&Installation {
+                path,
+                ..Default::default()
+            })?;
+            println!(
+                "{NAME} · {} {version} · CLI options found. Sign-in and execution untested.",
+                provider.label()
+            );
+        }
         Some("--check-config") => {
             let c = mandoor::config::Coordinator::selected(&paths)?
                 .ok_or_else(|| anyhow::anyhow!("No coordinator selected"))?;
@@ -85,7 +120,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "desktop")]
         Some("--smoke") => ui::smoke(paths),
         _ => bail!(
-            "Usage: mandoor [--status | --check-config | --check-codex [path] | --version | --request]"
+            "Usage: mandoor [--status | --check-config | --check-provider <claude|hermes> <path> | --check-codex [path] | --version | --request]"
         ),
     }
     Ok(())

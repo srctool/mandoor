@@ -4007,6 +4007,9 @@ dependencies = [
  "jiff 1.1.1",
  "ksni",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "reqwest",
  "serde",
  "serde-saphyr 3.2.0",
@@ -4015,6 +4018,7 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "uds_windows",
+ "url",
  "windows-sys 0.61.2",
 ]
 

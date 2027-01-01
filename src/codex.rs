@@ -1,6 +1,11 @@
 //! Explicitly enabled, non-interactive Codex CLI for reviewed Ask and Plan runs.
 //! Only the prompt and resolved context cross the process boundary.
-use crate::{config::*, engine::*};
+use crate::{
+    accounts::{self, Account},
+    config::*,
+    engine::*,
+    providers::{self, Pinned, Provider},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
@@ -27,12 +32,19 @@ pub struct Binary {
 
 impl Binary {
     pub fn resolve(path: &Path) -> Result<Self> {
-        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+        Self::named(path, if cfg!(windows) { "codex.exe" } else { "codex" })
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(crate) fn named(path: &Path, name: &str) -> Result<Self> {
         ensure!(
             path.is_absolute() && path.file_name() == Some(OsStr::new(name)),
             "Select the absolute path to the trusted {name} executable"
         );
-        let path = path.canonicalize().context("Cannot locate Codex CLI")?;
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("Cannot locate {name}"))?;
         let metadata = path.metadata()?;
         ensure!(metadata.is_file(), "Expected a CLI executable");
         #[cfg(unix)]
@@ -40,7 +52,7 @@ impl Binary {
             use std::os::unix::fs::PermissionsExt;
             ensure!(
                 metadata.permissions().mode() & 0o111 != 0,
-                "Codex CLI is not executable"
+                "{name} is not executable"
             );
         }
         Ok(Self {
@@ -49,7 +61,7 @@ impl Binary {
             modified: metadata.modified()?,
         })
     }
-    fn command(&self, dir: &Path) -> Command {
+    fn command(&self, dir: &Path, account: Option<&Account>) -> Command {
         let mut cmd = Command::new(&self.path);
         cmd.current_dir(dir)
             .stdin(Stdio::null())
@@ -76,6 +88,10 @@ impl Binary {
                 cmd.env(key, value);
             }
         }
+        if let Some(account) = account {
+            // Never change the parent's environment, even for concurrent workers.
+            cmd.env("CODEX_HOME", &account.home);
+        }
         #[cfg(unix)]
         cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
         #[cfg(windows)]
@@ -86,8 +102,8 @@ impl Binary {
         cmd
     }
 
-    fn exec(&self, dir: &Path) -> Command {
-        let mut cmd = self.command(dir);
+    fn exec(&self, dir: &Path, account: Option<&Account>) -> Command {
+        let mut cmd = self.command(dir, account);
         cmd.args([
             "--ask-for-approval",
             "never",
@@ -119,19 +135,22 @@ impl Binary {
         cmd
     }
 
-    fn probe(&self, dir: &Path) -> Result<()> {
-        check_command(self.exec(dir).arg("--version"))
+    fn probe(&self, dir: &Path, account: Option<&Account>) -> Result<()> {
+        check_command(self.exec(dir, account).arg("--version"))
             .context("Codex CLI does not accept the required read-only flags")?;
-        check_command(self.command(dir).args(["login", "status"]))
+        check_command(self.command(dir, account).args(["login", "status"]))
             .context("Codex login unavailable. Sign in using codex login in your terminal.")?;
         Ok(())
     }
 }
 
 pub fn inspect(path: &Path) -> Result<()> {
+    inspect_account(path, None)
+}
+pub fn inspect_account(path: &Path, account: Option<&Account>) -> Result<()> {
     let binary = Binary::resolve(path)?;
     let temp = tempfile::tempdir()?;
-    binary.probe(temp.path())
+    binary.probe(temp.path(), account)
 }
 
 fn check_command(cmd: &mut Command) -> Result<()> {
@@ -180,7 +199,7 @@ fn prompt(task: &Task, w: &Worker) -> String {
         RunMode::Task => unreachable!(),
     };
     // One proposal per task leaves no choice between lists.
-    let goal = if !task.roles.is_empty() && task.workers.first() == Some(&w.id) {
+    let goal = if !task.roles.is_empty() && task.proposer() == Some(w.id) {
         format!("{goal} {}", crate::proposal::request(&task.roles))
     } else {
         goal.to_owned()
@@ -195,12 +214,56 @@ const MAX_LINE: u64 = 1024 * 1024;
 const MAX_ANSWER: usize = 64 * 1024;
 enum Signal {
     Dispatch(u32, mpsc::Sender<()>),
+    /// Connected, but the CLI reports its session later.
+    Connected,
     Ready(String),
     Message(String),
     Usage(TokenUsage),
     End(Status, String),
 }
 type Outcome = (Status, String);
+
+#[derive(Debug)]
+struct NoQuota;
+impl std::fmt::Display for NoQuota {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex reported that credit or quota is exhausted")
+    }
+}
+impl std::error::Error for NoQuota {}
+
+// Only actual error envelopes can request an account change. Do not treat
+// a transient rate limit or explanations in model output as exhaustion.
+fn out_of_quota(event: &serde_json::Value) -> bool {
+    let error = &event["error"];
+    [&event["code"], &error["code"], &error["type"]]
+        .iter()
+        .any(|v| {
+            matches!(
+                v.as_str(),
+                Some(
+                    "insufficient_quota"
+                        | "usage_limit_reached"
+                        | "credits_exhausted"
+                        | "credit_balance_exhausted"
+                )
+            )
+        })
+        || [&event["message"], &error["message"]]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|m| {
+                let m = m.trim_start().to_ascii_lowercase();
+                [
+                    "you've hit your usage limit",
+                    "you have reached your usage limit",
+                    "you exceeded your current quota",
+                    "you are out of credits",
+                ]
+                .iter()
+                .any(|s| m.starts_with(s))
+            })
+}
 
 // Live observations belong to the current process, never to the replay log.
 // Use monotonic time so changing the system clock cannot trigger an alert.
@@ -239,6 +302,14 @@ pub struct Health {
     pub quiet_seconds: u64,
     pub warning: bool,
     pub process_live: bool,
+}
+
+fn clean(text: &str) -> Result<String> {
+    ensure!(text.len() <= MAX_ANSWER, "The answer exceeded 64 KiB");
+    Ok(text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect())
 }
 
 fn read_events(
@@ -289,11 +360,7 @@ fn read_events(
                 match item["type"].as_str() {
                     Some("agent_message") if value["type"] == "item.completed" => {
                         let text = item["text"].as_str().context("Missing response text")?;
-                        ensure!(text.len() <= MAX_ANSWER, "Codex answer exceeded 64 KiB");
-                        let text: String = text
-                            .chars()
-                            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                            .collect();
+                        let text = clean(text)?;
                         if updates < 8 {
                             let _ = tx.try_send(Signal::Message(text.clone()));
                             updates += 1;
@@ -313,6 +380,9 @@ fn read_events(
                     let _ = tx.try_send(Signal::Usage(usage));
                 }
             }
+            Some("turn.failed" | "error") if !complete && out_of_quota(&value) => {
+                return Err(NoQuota.into());
+            }
             Some("turn.failed" | "error") => bail!(
                 "Codex reported an error. Verify login, connectivity, model and usage limits."
             ),
@@ -327,37 +397,124 @@ fn read_events(
         .context("Codex returned no answer")
 }
 
+/// The reviewed executable behind one worker.
+enum Target {
+    Codex(Binary, Option<Account>),
+    Provider(Provider, Pinned),
+}
+impl Target {
+    /// Match the current settings with the review. Queue waits and restarts
+    /// can take long, so this runs again before every dispatch.
+    fn find(task: &Task, worker: &Worker, paths: &crate::paths::Paths) -> Result<Self, String> {
+        let settings = Settings::load(paths).ok().flatten().map(|(_, s)| s);
+        let name = providers::label(&worker.config.adapter);
+        if let Some(provider) = Provider::from_adapter(&worker.config.adapter) {
+            return settings
+                .and_then(|s| provider.pin(s.provider_clis.get(&provider)?).ok())
+                .filter(|now| Some(now) == task.provider_clis.get(&provider))
+                .map(|pinned| Self::Provider(provider, pinned))
+                .ok_or_else(|| format!("{name} changed or was disabled. Review again."));
+        }
+        let binary = settings
+            .as_ref()
+            .and_then(|s| Binary::resolve(s.codex_cli.as_ref()?).ok())
+            .filter(|cli| Some(cli) == task.codex_cli.as_ref())
+            .ok_or("Codex CLI changed or was disabled. Review again.")?;
+        let accounts = settings.map(|s| s.codex_accounts).unwrap_or_default();
+        let account = accounts::find(&accounts, worker.config.account.as_deref())
+            .map_err(|_| "Codex account changed or unavailable. Review again.")?;
+        Ok(Self::Codex(binary, account.cloned()))
+    }
+    fn unchanged(&self) -> Result<()> {
+        let same = match self {
+            Self::Codex(binary, _) => Binary::resolve(&binary.path)? == *binary,
+            Self::Provider(provider, pinned) => provider.pin(&pinned.install)? == *pinned,
+        };
+        ensure!(same, "{} changed after review", self.name());
+        Ok(())
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Codex(..) => "Codex",
+            Self::Provider(provider, _) => provider.label(),
+        }
+    }
+    fn probe(&self, dir: &Path, cancel: &AtomicBool) -> Result<()> {
+        match self {
+            Self::Codex(binary, account) => binary.probe(dir, account.as_ref()),
+            Self::Provider(provider, pinned) => pinned.probe(*provider, cancel),
+        }
+    }
+    fn command(&self, dir: &Path, model: &str) -> Command {
+        match self {
+            Self::Codex(binary, account) => {
+                let mut cmd = binary.exec(dir, account.as_ref());
+                if model != "default" {
+                    cmd.arg("--model").arg(model);
+                }
+                cmd.arg("-");
+                cmd
+            }
+            Self::Provider(provider, pinned) => pinned.command(*provider, dir, model),
+        }
+    }
+    fn owns_work(&self) -> bool {
+        match self {
+            Self::Codex(..) => true,
+            Self::Provider(provider, _) => provider.owns_work(),
+        }
+    }
+}
+
+/// Publish the session and usage. Interim text stays out, because only the
+/// final result has passed every check.
+fn read_answer(
+    provider: Provider,
+    model: &str,
+    stdout: impl io::Read,
+    tx: &SyncSender<Signal>,
+    monitor: &Monitor,
+) -> Result<String> {
+    let mut connected = false;
+    let answer = providers::stream::read(provider, model, BufReader::new(stdout), |session| {
+        monitor.activity.store(monitor.elapsed(), Ordering::Relaxed);
+        let signal = match session {
+            Some(id) => Signal::Ready(id.into()),
+            None if !connected => Signal::Connected,
+            None => return Ok(()),
+        };
+        connected = true;
+        tx.try_send(signal)
+            .map_err(|_| anyhow::anyhow!("Runtime unavailable"))
+    })?;
+    let text = clean(&answer.text)?;
+    let _ = tx.try_send(Signal::Usage(answer.usage));
+    Ok(text)
+}
+
 fn execute(
-    binary: &Binary,
+    target: Target,
     task: &Task,
     worker: &Worker,
     tx: &SyncSender<Signal>,
     cancel: Arc<AtomicBool>,
     monitor: Arc<Monitor>,
 ) -> Result<Outcome> {
-    validate(&worker.config, task.mode, worker.scenario)?;
+    crate::preflight::verify(&worker.config, task.mode, worker.scenario)?;
+    let name = target.name();
     let dir = tempfile::tempdir()?;
-    ensure!(
-        Binary::resolve(&binary.path)? == *binary,
-        "Codex executable changed after review"
-    );
-    binary.probe(dir.path())?;
-    ensure!(
-        Binary::resolve(&binary.path)? == *binary,
-        "Codex changed during preflight"
-    );
+    target.unchanged()?;
+    target.probe(dir.path(), &cancel)?;
+    target.unchanged()?;
     if cancel.load(Ordering::Acquire) {
         return Ok((Status::Cancelled, "Cancelled before dispatch".into()));
     }
-    let mut cmd = binary.exec(dir.path());
-    if worker.config.model != "default" {
-        cmd.arg("--model").arg(&worker.config.model);
-    }
-    cmd.arg("-")
-        .stdin(Stdio::piped())
+    let mut cmd = target.command(dir.path(), &worker.config.model);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = process::Owned::spawn(&mut cmd).context("Cannot start Codex")?;
+    let mut child =
+        process::Owned::spawn(&mut cmd).with_context(|| format!("Cannot start {name}"))?;
     // Keep stdin closed to project data until the runtime has durably
     // recorded process ownership. Dropping the gate aborts the dispatch.
     let (gate, permission) = mpsc::channel();
@@ -367,6 +524,27 @@ fn execute(
         child.stop()?;
         return Ok((Status::Cancelled, "Cancelled before prompt delivery".into()));
     }
+    // The prompt is on its way. From here on only a clean result proves that
+    // a client without its own work has nothing left running elsewhere.
+    let owned = target.owns_work();
+    let outcome = deliver(target, task, worker, tx, cancel, monitor, child);
+    match outcome {
+        Ok((Status::Completed, answer)) => Ok((Status::Completed, answer)),
+        _ if !owned => Ok((Status::Interrupted, detached(name))),
+        other => other,
+    }
+}
+
+fn deliver(
+    target: Target,
+    task: &Task,
+    worker: &Worker,
+    tx: &SyncSender<Signal>,
+    cancel: Arc<AtomicBool>,
+    monitor: Arc<Monitor>,
+    mut child: process::Owned,
+) -> Result<Outcome> {
+    let name = target.name();
     let stdout = child.child.stdout.take().unwrap();
     let mut stderr = child.child.stderr.take().unwrap();
     let mut stdin = child.child.stdin.take().unwrap();
@@ -377,8 +555,12 @@ fn execute(
     let failed = protocol_failure.clone();
     let activity = monitor.clone();
     monitor.activity.store(monitor.elapsed(), Ordering::Relaxed);
+    let model = worker.config.model.clone();
     let reader = thread::spawn(move || {
-        let result = read_events(stdout, &output, &activity);
+        let result = match target {
+            Target::Codex(..) => read_events(stdout, &output, &activity),
+            Target::Provider(p, _) => read_answer(p, &model, stdout, &output, &activity),
+        };
         failed.store(result.is_err(), Ordering::Release);
         result
     });
@@ -387,14 +569,14 @@ fn execute(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Err(_) => return Ok(unknown()),
+            Err(_) => return Ok(unknown(name)),
             Ok(None) => monitor.checked.store(monitor.elapsed(), Ordering::Relaxed),
         }
         // Valid EOF can precede a slow, clean shutdown. Only a rejected
         // event stream or an explicit cancellation warrants killing the job.
         stopping = cancel.load(Ordering::Acquire);
         if (stopping || protocol_failure.load(Ordering::Acquire)) && child.stop().is_err() {
-            return Ok(unknown());
+            return Ok(unknown(name));
         }
         thread::sleep(Duration::from_millis(40));
     };
@@ -405,26 +587,32 @@ fn execute(
         thread::sleep(Duration::from_millis(40));
     }
     if !child.empty() || !reader.is_finished() || !drain.is_finished() || !writer.is_finished() {
-        return Ok(unknown());
+        return Ok(unknown(name));
     }
     if stopping {
-        return Ok((Status::Cancelled, "Codex process stopped".into()));
+        return Ok((Status::Cancelled, format!("{name} process stopped")));
     }
     let answer = reader
         .join()
-        .map_err(|_| anyhow::anyhow!("Codex reader stopped"))??;
-    ensure!(status.success(), "Codex process exited unsuccessfully");
+        .map_err(|_| anyhow::anyhow!("{name} reader stopped"))??;
+    ensure!(status.success(), "{name} process exited unsuccessfully");
     ensure!(
         matches!(writer.join(), Ok(Ok(()))),
         "Could not deliver the prompt"
     );
     Ok((Status::Completed, answer))
 }
-fn unknown() -> Outcome {
+fn unknown(name: &str) -> Outcome {
     (
         Status::Interrupted,
-        "Codex termination unconfirmed. Slot held. Check the external session. No automatic retry."
-            .into(),
+        format!(
+            "{name} termination unconfirmed. Slot held. Check the external session. No automatic retry."
+        ),
+    )
+}
+fn detached(name: &str) -> String {
+    format!(
+        "The {name} client ended without a result. Its gateway can still be working on the prompt. Slot held. No automatic retry."
     )
 }
 
@@ -433,6 +621,8 @@ struct Running {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Signal>,
     duplicate_session: bool,
+    /// Its state could not be recorded. Later signals no longer count.
+    broken: bool,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -475,64 +665,20 @@ impl Pool {
             .workers
             .values()
             .filter(|w| {
-                w.config.adapter == CODEX
+                providers::external(&w.config.adapter)
                     && !self.active.contains_key(&w.id)
                     && matches!(w.status(), Status::Starting | Status::Stopping)
             })
             .map(|w| w.id)
             .collect::<Vec<_>>();
         for id in candidates {
-            let worker = engine.state.worker(id)?.clone();
-            ensure!(
-                worker.backend_pid.is_none() && worker.backend_session.is_none(),
-                "Codex dispatch already recorded"
-            );
-            if worker.status() == Status::Stopping {
-                engine.transition(
-                    id,
-                    now,
-                    Status::Cancelled,
-                    "Cancelled before dispatch",
-                    None,
-                )?;
-                continue;
-            }
-            let task = engine.state.tasks[&worker.task].clone();
-            let current = Settings::codex(paths)
-                .ok()
-                .flatten()
-                .and_then(|path| Binary::resolve(&path).ok());
-            let Some(binary) = current.filter(|cli| Some(cli) == task.codex_cli.as_ref()) else {
-                engine.transition(
-                    id,
-                    now,
-                    Status::Failed,
-                    "Codex CLI changed or was disabled. Review again.",
-                    None,
-                )?;
-                continue;
-            };
-            let (tx, rx) = mpsc::sync_channel(12);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let monitor = Arc::new(Monitor::new());
-            self.active.insert(
-                id,
-                Running {
-                    monitor: monitor.clone(),
-                    cancel: cancel.clone(),
-                    rx,
-                    duplicate_session: false,
-                },
-            );
-            thread::spawn(move || {
-                let (status, message) = execute(&binary, &task, &worker, &tx, cancel, monitor)
-                    .unwrap_or_else(|err| (Status::Failed, format!("{err:#}")));
-                let _ = tx.send(Signal::End(status, message));
-            });
+            engine.isolated(id, now, |e| self.dispatch(e, paths, id, now))?;
         }
         let mut finished = vec![];
         for (&id, job) in &mut self.active {
-            let stopping = engine.state.workers[&id].status() == Status::Stopping;
+            let w = &engine.state.workers[&id];
+            let stopping = w.status() == Status::Stopping;
+            let name = &providers::label(&w.config.adapter).to_owned();
             if stopping {
                 job.cancel.store(true, Ordering::Release);
             }
@@ -541,16 +687,28 @@ impl Pool {
                     Ok(value) => value,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        let (s, m) = unknown();
+                        let (s, m) = unknown(name);
                         Signal::End(s, m)
                     }
                 };
-                match event {
-                    Signal::Dispatch(pid, gate) if !stopping => {
-                        engine.record(now, Change::CodexDispatch(id, pid))?;
-                        self.pending.push(gate);
+                let quiet = stopping || job.broken || job.duplicate_session;
+                let stands = match event {
+                    Signal::Dispatch(pid, gate) if !quiet => {
+                        let dispatched = Change::CodexDispatch(id, pid, process::birth(pid));
+                        let stands = engine.isolated(id, now, |e| e.record(now, dispatched))?;
+                        // Without its record the gate closes and no prompt is sent.
+                        if stands {
+                            self.pending.push(gate);
+                        }
+                        stands
                     }
-                    Signal::Ready(session) if !stopping => {
+                    Signal::Connected if !quiet => {
+                        let message = format!("{name} connected. Waiting for response.");
+                        engine.isolated(id, now, |e| {
+                            e.transition(id, now, Status::Running, &message, None)
+                        })?
+                    }
+                    Signal::Ready(session) if !quiet => {
                         if engine
                             .state
                             .workers
@@ -563,69 +721,172 @@ impl Pool {
                             job.cancel.store(true, Ordering::Release);
                             continue;
                         }
-                        engine.transition(
-                            id,
-                            now,
-                            Status::Running,
-                            "Codex connected. Waiting for response.",
-                            None,
-                        )?;
-                        engine.record(now, Change::CodexThread(id, session))?;
+                        engine.isolated(id, now, |e| {
+                            if e.state.workers[&id].status() == Status::Starting {
+                                let message = format!("{name} connected. Waiting for response.");
+                                e.transition(id, now, Status::Running, &message, None)?;
+                            }
+                            e.record(now, Change::CodexThread(id, session))
+                        })?
                     }
-                    Signal::Message(text) if !stopping && !job.duplicate_session => {
-                        engine.record(now, Change::CodexMessage(id, text))?;
-                    }
-                    Signal::Usage(usage) if !stopping && !job.duplicate_session => {
-                        engine.record(now, Change::CodexUsage(id, usage))?;
-                    }
+                    Signal::Message(text) if !quiet => engine
+                        .isolated(id, now, |e| e.record(now, Change::CodexMessage(id, text)))?,
+                    Signal::Usage(usage) if !quiet => engine
+                        .isolated(id, now, |e| e.record(now, Change::CodexUsage(id, usage)))?,
                     Signal::End(status, message) => {
-                        if stopping && status != Status::Interrupted {
-                            engine.transition(id, now, Status::Cancelled, "Codex stopped", None)?;
-                        } else if job.duplicate_session && status != Status::Interrupted {
-                            engine.transition(
-                                id,
-                                now,
-                                Status::Failed,
-                                "Codex reused an existing session ID",
-                                None,
-                            )?;
-                        } else {
-                            engine.transition(id, now, status, &message, None)?;
-                        }
+                        let ended = status != Status::Interrupted;
+                        let (broken, duplicate) = (job.broken, job.duplicate_session);
+                        engine.isolated(id, now, |e| {
+                            let (status, message) = if stopping && ended {
+                                (Status::Cancelled, format!("{name} stopped"))
+                            } else if broken {
+                                // Set aside already. Free its slot once the
+                                // process is known to have stopped.
+                                if !ended || e.state.worker(id)?.status().terminal() {
+                                    return Ok(());
+                                }
+                                let message =
+                                    format!("{name} stopped. Mandoor could not record its work.");
+                                (Status::Failed, message)
+                            } else if duplicate && ended {
+                                let message = format!("{name} reused an existing session ID");
+                                (Status::Failed, message)
+                            } else if status == Status::WaitingInput {
+                                return e.block_quota(id, now);
+                            } else {
+                                (status, message)
+                            };
+                            e.transition(id, now, status, &message, None)
+                        })?;
                         finished.push(id);
                         break;
                     }
-                    _ => {}
+                    _ => true,
+                };
+                if !stands {
+                    job.broken = true;
+                    job.cancel.store(true, Ordering::Release);
                 }
             }
         }
         for id in finished {
             self.active.remove(&id);
         }
+        end_survivors(engine, now, |id| self.active.contains_key(&id))
+    }
+    fn dispatch(
+        &mut self,
+        engine: &mut Engine,
+        paths: &crate::paths::Paths,
+        id: Id,
+        now: u64,
+    ) -> Result<()> {
+        let worker = engine.state.worker(id)?.clone();
+        ensure!(
+            worker.backend_pid.is_none() && worker.backend_session.is_none(),
+            "Dispatch already recorded"
+        );
+        if worker.status() == Status::Stopping {
+            engine.transition(
+                id,
+                now,
+                Status::Cancelled,
+                "Cancelled before dispatch",
+                None,
+            )?;
+            return Ok(());
+        }
+        let task = engine.state.tasks[&worker.task].clone();
+        let target = match Target::find(&task, &worker, paths) {
+            Ok(target) => target,
+            Err(why) => {
+                engine.transition(id, now, Status::Failed, &why, None)?;
+                return Ok(());
+            }
+        };
+        let (tx, rx) = mpsc::sync_channel(12);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let monitor = Arc::new(Monitor::new());
+        self.active.insert(
+            id,
+            Running {
+                monitor: monitor.clone(),
+                cancel: cancel.clone(),
+                rx,
+                duplicate_session: false,
+                broken: false,
+            },
+        );
+        thread::spawn(move || {
+            let (status, message) = execute(target, &task, &worker, &tx, cancel, monitor)
+                .unwrap_or_else(|err| {
+                    if err.is::<NoQuota>() {
+                        (Status::WaitingInput, NoQuota.to_string())
+                    } else {
+                        (Status::Failed, format!("{err:#}"))
+                    }
+                });
+            let _ = tx.send(Signal::End(status, message));
+        });
         Ok(())
     }
+}
+
+/// A killed process can outlive the runtime that started it. End it only when
+/// it is provably the same process, and report the kill once nothing is left.
+fn end_survivors(engine: &mut Engine, now: u64, owned: impl Fn(Id) -> bool) -> Result<()> {
+    let survivors: Vec<_> = engine
+        .state
+        .workers
+        .values()
+        .filter(|w| {
+            w.killed.is_some()
+                && w.status() == Status::Interrupted
+                && providers::external(&w.config.adapter)
+                && !owned(w.id)
+        })
+        .filter_map(|w| Some((w.clone(), w.backend_pid?)))
+        .collect();
+    for (w, pid) in survivors {
+        if !process::gone(pid) {
+            process::stop_survivor(pid, w.backend_birth.as_deref());
+        } else if Provider::from_adapter(&w.config.adapter).is_none_or(Provider::owns_work) {
+            engine.isolated(w.id, now, |e| {
+                e.transition(w.id, now, Status::Cancelled, crate::kill::STOPPED, None)?;
+                e.schedule(now)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn close_interrupted(engine: &mut Engine, worker: Id, now: u64) -> Result<()> {
     let w = engine.state.worker(worker)?;
     ensure!(
-        w.config.adapter == CODEX && w.status() == Status::Interrupted,
-        "Only an interrupted Codex attempt can be closed"
+        providers::external(&w.config.adapter) && w.status() == Status::Interrupted,
+        "Only an interrupted external attempt can be closed"
     );
+    let name = providers::label(&w.config.adapter);
     let pid = w
         .backend_pid
         .context("Cannot verify the previous process identity.")?;
     ensure!(
         process::gone(pid),
-        "Codex process may still be active. The slot is reserved. Check the process before retrying."
+        "{name} process may still be active. The slot is reserved. Check the process before retrying."
     );
-    engine.transition(
-        worker,
-        now,
-        Status::Failed,
-        "Closed after interruption. Process ended, result unknown. No retry sent.",
-        None,
-    )?;
+    // Ending the client says nothing about work inside the Hermes gateway.
+    let message = match Provider::from_adapter(&w.config.adapter) {
+        Some(provider) if !provider.owns_work() => format!(
+            "Closed after interruption. The client ended, but the {name} gateway may still finish this prompt. No retry sent."
+        ),
+        _ => "Closed after interruption. Process ended, result unknown. No retry sent.".into(),
+    };
+    let status = if w.killed.is_some() {
+        Status::Cancelled
+    } else {
+        Status::Failed
+    };
+    engine.transition(worker, now, status, &message, None)?;
     engine.schedule(now)
 }
 
@@ -635,6 +896,85 @@ mod tests {
 
     const START: &str = "{\"type\":\"thread.started\",\"thread_id\":\"test\"}\n";
     const MESSAGE: &str = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"response\"}}\n";
+
+    #[test]
+    fn a_report_that_cannot_be_recorded_stops_only_its_own_agent() {
+        let scenarios = [Scenario::Pause, Scenario::Pause];
+        let (_dir, paths, _, mut engine, _) = crate::journal::tests::lab(&scenarios);
+        let mut pool = Pool::default();
+        let mut agents = vec![];
+        for (id, w) in &mut engine.state.workers {
+            w.config.adapter = CODEX.into();
+            w.backend_pid = Some(u32::MAX >> 1);
+            w.progress.status = Status::Running;
+            let (tx, rx) = mpsc::sync_channel(12);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let running = Running {
+                monitor: Arc::new(Monitor::new()),
+                cancel: cancel.clone(),
+                rx,
+                duplicate_session: false,
+                broken: false,
+            };
+            pool.active.insert(*id, running);
+            agents.push((*id, tx, cancel));
+        }
+        let [(bad, to_bad, stop_bad), (good, to_good, stop_good)] = &agents[..] else {
+            unreachable!()
+        };
+        // Text before the session ID is refused by the journal.
+        to_bad.send(Signal::Message("early".into())).unwrap();
+        to_good.send(Signal::Ready("session-1".into())).unwrap();
+        let mut turn = |engine: &mut Engine, now| {
+            engine
+                .absorb(&paths, |e| pool.poll(e, &paths, now))
+                .unwrap();
+        };
+        turn(&mut engine, 10);
+        // Its process may still run, so the slot stays reserved until it ends.
+        let w = engine.state.worker(*bad).unwrap();
+        assert_eq!(w.status(), Status::Interrupted);
+        assert!(w.progress.message.contains("could not record"));
+        assert!(stop_bad.load(Ordering::Acquire) && !stop_good.load(Ordering::Acquire));
+        let w = engine.state.worker(*good).unwrap();
+        assert_eq!(w.backend_session.as_deref(), Some("session-1"));
+        let end = |text: &str, status| Signal::End(status, text.into());
+        to_bad.send(end("late", Status::Completed)).unwrap();
+        to_good.send(end("Answer", Status::Completed)).unwrap();
+        turn(&mut engine, 20);
+        let status = |id| engine.state.worker(id).unwrap().status();
+        assert_eq!(status(*bad), Status::Failed);
+        assert_eq!(status(*good), Status::Completed);
+    }
+
+    #[test]
+    fn only_explicit_provider_exhaustion_requests_an_account_switch() {
+        let parse = |data: &str| {
+            let (tx, _rx) = mpsc::sync_channel(12);
+            read_events(data.as_bytes(), &tx, &Monitor::new())
+        };
+        for event in [
+            r#"{"type":"turn.failed","error":{"code":"insufficient_quota","message":"private details"}}"#,
+            r#"{"type":"error","message":"You've hit your usage limit. private details"}"#,
+            r#"{"type":"turn.failed","error":{"type":"usage_limit_reached"}}"#,
+        ] {
+            let error = parse(event).unwrap_err();
+            assert!(error.is::<NoQuota>());
+            assert!(!error.to_string().contains("private"));
+        }
+        for event in [
+            r#"{"type":"error","code":"rate_limit_exceeded","message":"429 Too Many Requests"}"#,
+            r#"{"type":"error","message":"Login required"}"#,
+            r#"{"type":"turn.failed","error":{"message":"An article about insufficient_quota"}}"#,
+            r#"{"type":"unknown","code":"insufficient_quota"}"#,
+        ] {
+            assert!(!parse(event).unwrap_err().is::<NoQuota>());
+        }
+        let answer = "You are out of credits";
+        let message = MESSAGE.replace("response", answer);
+        let stream = format!(r#"{START}{message}{{"type":"turn.completed"}}"#);
+        assert_eq!(parse(&stream).unwrap(), answer);
+    }
 
     #[test]
     fn bounded_updates_leave_room_for_usage_and_final_answer() {

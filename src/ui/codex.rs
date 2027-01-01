@@ -15,7 +15,11 @@ fn suggestion() -> Option<PathBuf> {
 }
 
 impl Ui {
-    pub(super) fn check_codex(&mut self, cx: &mut Ctx) {
+    pub(super) fn check_codex(
+        &mut self,
+        profile: Option<mandoor::accounts::Account>,
+        cx: &mut Ctx,
+    ) {
         if self.probing {
             return;
         }
@@ -25,7 +29,9 @@ impl Ui {
         cx.spawn(async move |this, cx| {
             let exe = path.clone();
             let result = cx
-                .background_spawn(async move { mandoor::codex::inspect(&exe) })
+                .background_spawn(
+                    async move { mandoor::codex::inspect_account(&exe, profile.as_ref()) },
+                )
                 .await;
             let _ = this.update(cx, |ui, cx| {
                 ui.probing = false;
@@ -69,7 +75,7 @@ impl Ui {
                 "Check & enable",
                 false,
                 cx,
-                Ui::check_codex,
+                |ui, cx| ui.check_codex(None, cx),
             ));
             if configured.is_some() {
                 actions = actions.child(button("disable-codex", "Disable", false, cx, |ui, _| {
@@ -77,7 +83,7 @@ impl Ui {
                 }));
             }
         }
-        card.child(actions).child(hint("Use agent ID codex. The prompt and resolved instructions, including reference text, are sent only after review. Model access is checked by the provider at execution.",cx))
+        card.child(actions).child(hint("Use agent ID codex. The prompt and resolved instructions, including reference text, are sent only after review. Model access is checked by the provider at execution.",cx)).child(self.accounts_panel(window,cx))
     }
 }
 
@@ -105,9 +111,26 @@ impl Ui {
             return;
         };
         self.preflight = Preflight::Checking;
+        let keys: std::collections::BTreeSet<_> = resolved
+            .iter()
+            .filter(|r| r.adapter == CODEX)
+            .map(|r| r.account.clone())
+            .collect();
+        let accounts = self.view.codex_accounts.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { mandoor::codex::inspect(&cli) })
+                .background_spawn(async move {
+                    for key in keys {
+                        let account = mandoor::accounts::find(&accounts, key.as_deref())?;
+                        mandoor::codex::inspect_account(&cli, account).with_context(|| {
+                            format!(
+                                "Check sign-in for {}",
+                                mandoor::accounts::label(&accounts, key.as_deref())
+                            )
+                        })?;
+                    }
+                    Ok(())
+                })
                 .await;
             let _ = this.update(cx, |ui, cx| {
                 if ui.review.as_ref().is_some_and(|review| review.0 == id) {
@@ -139,8 +162,9 @@ impl Ui {
     }
     pub(super) fn review_ready(&self) -> bool {
         self.review.as_ref().is_some_and(|(id, _, resolved)| {
-            !resolved.iter().any(|r| r.adapter == CODEX)
-                || matches!(self.preflight,Preflight::Ready(token) if *id==token)
+            *id != LOCAL_PREVIEW
+                && (!resolved.iter().any(|r| r.adapter == CODEX)
+                    || matches!(self.preflight,Preflight::Ready(token) if *id==token))
         })
     }
     pub(super) fn codex_review(&self, cx: &Ctx) -> Div {

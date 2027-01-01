@@ -15,6 +15,7 @@ agents:
     name: Local coding
     adapter: codex
     model: '1.0'
+    models: ['1.0', '0.9', 'beta']
 ";
 
 fn setup() -> (tempfile::TempDir, Paths, PathBuf) {
@@ -36,6 +37,10 @@ fn yaml_selection_preserves_order_profiles_and_comments_on_revalidation() {
     fs::write(root.join("coordinator.yaml"), MANIFEST).unwrap();
     let selected = Coordinator::select(&paths, &root).unwrap();
     assert_eq!(selected.name, "Lab #1");
+    assert_eq!(
+        selected.agents["local-coding"].models,
+        ["1.0", "0.9", "beta"]
+    );
     assert_eq!(
         selected.agents["local-coding"].model.as_deref(),
         Some("1.0")
@@ -114,6 +119,9 @@ fn invalid_yaml_never_falls_back_or_overwrites_the_selection() {
     for invalid in [
         format!("{MANIFEST}name: duplicate\n"),
         MANIFEST.replace("agent.md", "../outside.md"),
+        MANIFEST.replace("'beta'", "'0.9'"),
+        MANIFEST.replace("'beta'", "''"),
+        MANIFEST.replace("'beta'", "' invalid '"),
         MANIFEST.replace("schema_version: 1", "schema_version: 2"),
     ] {
         fs::write(root.join("coordinator.yaml"), invalid).unwrap();

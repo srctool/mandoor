@@ -1,9 +1,15 @@
 //! The task's account of who did what, when and why.
 use super::*;
+use gpui::base::InteractiveElementExt as _;
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use mandoor::engine::Task as Job;
 use mandoor::timeline::{self, Bar, Entry, Kind, Phase, Timeline};
-use std::collections::BTreeSet;
+mod chart;
+mod links;
+#[cfg(debug_assertions)]
+pub(super) mod smoke;
+#[cfg(debug_assertions)]
+pub(super) use smoke::{smoke, smoke_handoffs, smoke_links};
 
 /// Enough to scan quickly. Earlier entries load on request.
 const PAGE: usize = 60;
@@ -28,14 +34,38 @@ impl Filter {
 }
 #[derive(Default)]
 pub(super) struct View {
+    #[cfg(debug_assertions)]
+    probe: Option<smoke::Probe>,
     data: Option<Timeline>,
     filter: Filter,
+    large_text: bool,
+    by_time: bool,
     worker: Option<Id>,
     /// Expanded entries by their position in the full list.
-    open: BTreeSet<usize>,
+    open: HashMap<usize, FocusHandle>,
+    inspection: Option<links::Inspection>,
     shown: usize,
+    scroll: ScrollHandle,
+    /// Matching entries already visible when the reader left the bottom.
+    frozen: Option<usize>,
+    away_from_top: bool,
 }
 impl View {
+    fn copy_text(&mut self, text: String, cx: &mut Ctx) {
+        let item = ClipboardItem::new_string(text);
+        #[cfg(debug_assertions)]
+        if let Some(probe) = &mut self.probe {
+            probe.copied = Some(item);
+            return;
+        }
+        cx.write_to_clipboard(item);
+    }
+
+    fn scale(&self, cx: &App) -> f32 {
+        cx.text_scale_factor()
+            .max(if self.large_text { 1.5 } else { 1.0 })
+    }
+
     /// The task whose entries are missing or older than the current state.
     pub fn due(&self, page: &Page, revision: Id) -> Option<Id> {
         let Page::Task(task) = page else {
@@ -47,21 +77,118 @@ impl View {
             .then_some(*task)
     }
     pub fn receive(&mut self, data: Timeline) {
-        if self.data.as_ref().is_none_or(|t| t.task != data.task) {
+        let reset = self.data.as_ref().is_none_or(|t| t.task != data.task);
+        if reset {
             *self = Self {
                 shown: PAGE,
                 ..Self::default()
             };
         }
+        let prior = self.visible().len();
         self.data = Some(data);
+        let count = self.visible().len();
+        if reset || count < prior {
+            self.latest();
+        } else if count > prior {
+            if self.at_end() && !self.inspecting() {
+                self.latest();
+            } else {
+                self.frozen.get_or_insert(prior);
+            }
+        }
+    }
+    fn at_end(&self) -> bool {
+        self.scroll.max_offset().y + self.scroll.offset().y <= px(2.)
+    }
+    fn latest(&mut self) {
+        self.frozen = None;
+        self.shown = PAGE;
+        self.away_from_top = false;
+        self.scroll.scroll_to_bottom();
+    }
+    fn earlier(&mut self, preserve: bool) {
+        let count = self.frozen.unwrap_or_else(|| self.visible().len());
+        let added = count.saturating_sub(self.shown).min(PAGE);
+        if added > 0 {
+            // Keep the current top row in view when prepending older entries.
+            let anchor = if preserve {
+                let entries = self.visible();
+                let start = count - self.shown;
+                let first = groups(&entries[start..count])
+                    .nth(self.scroll.top_item())
+                    .map_or(entries[start].0, |g| g[0].0);
+                groups(&entries[start - added..count])
+                    .take_while(|g| g.last().unwrap().0 < first)
+                    .count()
+            } else {
+                0
+            };
+            self.shown += added;
+            self.scroll.scroll_to_top_of_item(anchor);
+            self.away_from_top = false;
+        }
+    }
+    fn problem(&mut self, position: usize) {
+        let count = self.visible().len();
+        self.frozen = None;
+        self.shown = self.shown.max(count.saturating_sub(position));
+        self.away_from_top = false;
+        let first = count.saturating_sub(self.shown);
+        let target = groups(&self.visible()[first..position]).count();
+        self.scroll.scroll_to_top_of_item(target);
+    }
+    /// Runs with the task's existing refresh. Handles wheel, keyboard and
+    /// scrollbar movement, including the last event in an idle task.
+    pub fn poll_scroll(&mut self) {
+        if self.inspecting() || self.scroll.bounds().size.height <= px(0.) {
+            return;
+        }
+        if self.frozen.is_some() && self.at_end() {
+            self.latest();
+        } else if self.scroll.offset().y < -px(2.) {
+            self.away_from_top = true;
+        } else if self.away_from_top && !self.at_end() {
+            self.earlier(true);
+            self.away_from_top = false;
+        }
+    }
+    fn copy_loaded(&self) -> String {
+        let entries = self.visible();
+        let end = self.frozen.unwrap_or(entries.len());
+        plain(&entries[end.saturating_sub(self.shown)..end])
     }
     fn visible(&self) -> Vec<(usize, &Entry)> {
         let entries = self.data.iter().flat_map(|t| &t.entries).enumerate();
         entries
             .filter(|(_, e)| self.filter.accepts(e.kind))
-            .filter(|(_, e)| self.worker.is_none() || e.worker == self.worker)
+            // A handoff appears under both the sending and receiving worker.
+            .filter(|(_, e)| {
+                self.worker.is_none_or(|id| {
+                    e.worker == Some(id)
+                        || e.replaces == Some(id)
+                        || e.reason
+                            .as_ref()
+                            .is_some_and(|r| r.received_from.contains(&id))
+                })
+            })
             .collect()
     }
+}
+/// Keep every event in the journal and clipboard. Collapse adjacent, identical
+/// progress in the rendered list only, without merging days or long gaps.
+fn groups<'a>(entries: &'a [(usize, &'a Entry)]) -> impl Iterator<Item = &'a [(usize, &'a Entry)]> {
+    entries.chunk_by(|(i, a), (j, b)| {
+        *j == i + 1
+            && a.kind == Kind::Progress
+            && a.kind == b.kind
+            && a.worker == b.worker
+            && a.text == b.text
+            && a.reason == b.reason
+            && a.target == b.target
+            && a.detail == b.detail
+            && b.at.abs_diff(a.at) < 5 * 60_000
+            && day(a.at) == day(b.at)
+    })
 }
 fn local(at: u64) -> ZonedDateTime {
     Timestamp::from_millisecond(at as i64)
@@ -69,7 +196,12 @@ fn local(at: u64) -> ZonedDateTime {
         .to_zoned_datetime(TimeZone::system())
 }
 fn clock(at: u64) -> String {
-    local(at).strftime("%H:%M:%S").to_string()
+    let pattern = if mandoor::platform::twelve_hour_clock() {
+        "%I:%M:%S %p"
+    } else {
+        "%H:%M:%S"
+    };
+    local(at).strftime(pattern).to_string()
 }
 fn day(at: u64) -> String {
     local(at).strftime("%A, %-d %B %Y").to_string()
@@ -111,72 +243,6 @@ fn color(kind: Kind, cx: &App) -> Hsla {
         Kind::Progress => t.muted_foreground,
     }
 }
-fn phase_color(phase: Phase, cx: &App) -> Hsla {
-    let t = cx.theme();
-    match phase {
-        Phase::Waiting => t.muted_foreground.opacity(0.35),
-        Phase::Working => t.success,
-        Phase::NeedsYou => t.warning,
-    }
-}
-fn bars(bars: &[Bar], start: u64, end: u64, cx: &App) -> Div {
-    let total = end.saturating_sub(start).max(1) as f32;
-    let mut legend = row().flex_wrap();
-    for phase in [Phase::Waiting, Phase::Working, Phase::NeedsYou] {
-        legend = legend.child(
-            row()
-                .gap_1()
-                .child(div().size(px(8.)).rounded_sm().bg(phase_color(phase, cx)))
-                .child(hint(phase.label(), cx)),
-        );
-    }
-    let mut chart = div().flex().flex_col().gap_1();
-    for bar in bars {
-        let mut track = div()
-            .relative()
-            .flex_1()
-            .h(px(10.))
-            .rounded_sm()
-            .bg(cx.theme().secondary);
-        let mut spent = [0; 3];
-        for span in &bar.spans {
-            let to = span.to.unwrap_or(end).max(span.from);
-            spent[span.phase as usize] += to - span.from;
-            let from = span.from.saturating_sub(start) as f32 / total;
-            let width = (to - span.from) as f32 / total;
-            track = track.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .left(relative(from.min(1.)))
-                    .w(relative(width.min(1.)))
-                    .min_w(px(1.))
-                    .bg(phase_color(span.phase, cx)),
-            );
-        }
-        let [waiting, working, you] = spent;
-        let mut words = vec![format!("{} working", timeline::duration(working))];
-        if waiting >= 1000 {
-            words.push(format!("{} waiting", timeline::duration(waiting)));
-        }
-        if you >= 1000 {
-            words.push(format!("{} on you", timeline::duration(you)));
-        }
-        chart = chart.child(
-            row()
-                .child(div().w(px(130.)).flex_shrink_0().child(bar.name.clone()))
-                .child(track)
-                .child(
-                    div()
-                        .w(px(230.))
-                        .flex_shrink_0()
-                        .child(hint(words.join(" · "), cx)),
-                ),
-        );
-    }
-    div().flex().flex_col().gap_2().child(legend).child(chart)
-}
 impl Ui {
     pub(super) fn timeline_summary(&self, task: &Job) -> Option<String> {
         let data = self.timeline.data.as_ref().filter(|t| t.task == task.id)?;
@@ -188,20 +254,51 @@ impl Ui {
         ))
     }
     pub(super) fn timeline_panel(&self, task: &Job, cx: &mut Ctx) -> Div {
-        let list = panel(cx).child(heading("Timeline"));
         let view = &self.timeline;
+        let scale = view.scale(cx);
+        let list = panel(cx).min_w_0().text_size(px(13. * scale));
+        let title = heading("Timeline").text_size(px(14. * scale));
         let Some(data) = view.data.as_ref().filter(|t| t.task == task.id) else {
-            return list.child(hint("Loading the timeline", cx));
+            return list.child(title).child(hint("Loading the timeline", cx));
         };
-        let Some(first) = data.entries.first() else {
-            return list.child(hint("No events yet", cx));
-        };
-        let open = data
-            .bars
-            .iter()
-            .any(|b| b.spans.iter().any(|s| s.to.is_none()));
-        let last = data.entries.iter().map(|e| e.at).max().unwrap_or(first.at);
-        let end = if open { runtime::now() } else { last };
+        if data.entries.is_empty() {
+            return list.child(title).child(hint("No events yet", cx));
+        }
+        let end = data.end_at(&self.view.state, task, runtime::now());
+        let mut modes = row().gap_1();
+        for (label, by_time) in [("By phase", false), ("By time", true)] {
+            let active = view.by_time == by_time;
+            modes = modes.child(
+                button(label, label, active, cx, move |ui, _| {
+                    ui.timeline.by_time = by_time
+                })
+                .aria_toggled(choice(active))
+                .h_auto()
+                .min_h(px(29.))
+                .text_size(px(12. * scale)),
+            );
+        }
+        let list = list.child(
+            row()
+                .flex_wrap()
+                .child(title)
+                .child(hint("Elapsed", cx).text_size(px(12. * scale)))
+                .child(chart::timer(end.saturating_sub(task.created), scale, cx))
+                .child(pad())
+                .child(modes)
+                .child(
+                    button(
+                        "timeline-text",
+                        "Larger text",
+                        view.large_text,
+                        cx,
+                        |ui, _| {
+                            ui.timeline.large_text = !ui.timeline.large_text;
+                        },
+                    )
+                    .aria_toggled(choice(view.large_text)),
+                ),
+        );
         let mut filters = row().flex_wrap();
         for filter in [
             Filter::All,
@@ -216,79 +313,173 @@ impl Ui {
                     format!("{filter:?}"),
                     on,
                     cx,
-                    move |ui, _| ui.timeline.filter = filter,
+                    move |ui, _| {
+                        ui.timeline.filter = filter;
+                        ui.timeline.latest();
+                    },
                 )
+                .text_size(px(12. * scale))
+                .h_auto()
+                .min_h(px(29.))
+                .max_w_full()
+                .whitespace_normal()
                 .aria_toggled(choice(on)),
             );
         }
         if data.bars.len() > 1 {
             for bar in &data.bars {
                 let (id, on) = (bar.worker, view.worker == Some(bar.worker));
-                filters = filters.child(
-                    button(
-                        format!("timeline-worker-{id}"),
-                        bar.name.clone(),
-                        on,
-                        cx,
-                        move |ui, _| ui.timeline.worker = (!on).then_some(id),
-                    )
-                    .aria_toggled(choice(on)),
-                );
+                let filter = button(
+                    format!("timeline-worker-{id}"),
+                    bar.name.clone(),
+                    on,
+                    cx,
+                    move |ui, _| {
+                        ui.timeline.worker = (!on).then_some(id);
+                        ui.timeline.latest();
+                    },
+                )
+                .text_size(px(12. * scale))
+                .h_auto()
+                .min_h(px(29.))
+                .max_w_full()
+                .whitespace_normal()
+                .aria_toggled(choice(on));
+                filters = filters.child(filter);
             }
         }
         let entries = view.visible();
-        let text = plain(&entries);
+
         filters = filters.child(pad()).child(button(
             "timeline-copy",
             "Copy as text",
             false,
             cx,
-            move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
+            |ui, cx| ui.timeline.copy_text(ui.timeline.copy_loaded(), cx),
         ));
         let mut list = list
-            .child(bars(&data.bars, first.at, end, cx))
-            .child(
-                hint(timeline::totals(&self.view.state, task, data, end), cx).whitespace_normal(),
+            .child(chart::workers(
+                &data.bars,
+                task.created,
+                end,
+                view.by_time,
+                scale,
+                cx,
+            ))
+            .when_some(
+                timeline::task_notes(&self.view.state, task),
+                |list, notes| {
+                    list.child(
+                        hint(notes, cx)
+                            .text_size(px(12. * scale))
+                            .whitespace_normal(),
+                    )
+                },
             )
             .child(filters);
         if entries.is_empty() {
             return list.child(hint("No events match this filter", cx));
         }
-        let hidden = entries.len().saturating_sub(view.shown);
+        let end = view.frozen.unwrap_or(entries.len());
+        let unread = entries.len() - end;
+        let hidden = end.saturating_sub(view.shown);
+        let mut navigation = row().flex_wrap();
         if hidden > 0 {
-            list = list.child(row().child(button(
+            navigation = navigation.child(button(
                 "timeline-earlier",
-                format!("Show earlier events ({hidden})"),
+                format!("Show earlier ({hidden})"),
                 false,
                 cx,
-                |ui, _| ui.timeline.shown += PAGE,
-            )));
+                |ui, _| ui.timeline.earlier(false),
+            ));
         }
+        if let Some(position) = entries.iter().position(|(_, e)| e.kind == Kind::Problem) {
+            navigation = navigation.child(button(
+                "timeline-problem",
+                "Jump to first problem",
+                false,
+                cx,
+                move |ui, _| ui.timeline.problem(position),
+            ));
+        }
+        let label = if unread == 0 {
+            "Jump to latest".to_string()
+        } else {
+            format!("Jump to latest · {unread} new")
+        };
+        navigation = navigation.child(pad()).child(button(
+            "timeline-latest",
+            label,
+            unread > 0,
+            cx,
+            |ui, _| ui.timeline.latest(),
+        ));
+        list = list.child(navigation);
         let mut heading_day = String::new();
-        let mut rows = div().flex().flex_col();
-        for (n, (index, entry)) in entries.iter().enumerate().skip(hidden) {
+        let mut rows = div()
+            .id("timeline-entries")
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .track_scroll(&view.scroll)
+            .lock_scroll_axis();
+        let entries = &entries[..end];
+        let mut previous = hidden.checked_sub(1).map(|n| entries[n].1.at);
+        for batch in groups(&entries[hidden..]) {
+            let (_, entry) = batch[0];
+            // A single scroll child per group makes jump targets independent
+            // of date headings, quiet gaps and expanded detail rows.
+            let mut group = div().flex().flex_col().min_w_0().pr_3().flex_shrink_0();
             let today = day(entry.at);
             if today != heading_day {
-                rows = rows.child(div().py_1().child(hint(today.clone(), cx)));
+                group = group.child(
+                    div()
+                        .py_1()
+                        .child(hint(today.clone(), cx).text_size(px(12. * scale))),
+                );
                 heading_day = today;
             }
             // Name long quiet periods instead of leaving a silent gap.
-            let before = n.checked_sub(1).map(|n| entries[n].1.at);
-            let gap = before.map_or(0, |at| entry.at.saturating_sub(at));
-            if gap >= 5 * 60_000 && view.filter == Filter::All && view.worker.is_none() {
-                rows = rows.child(div().pl(px(96.)).py_1().child(hint(
-                    format!("{} without events", timeline::duration(gap)),
-                    cx,
-                )));
+            let before = previous;
+            previous = batch.last().map(|(_, e)| e.at);
+            if view.filter == Filter::All
+                && view.worker.is_none()
+                && let Some(label) = before.and_then(|from| data.quiet_period(from, entry.at))
+            {
+                group = group.child(
+                    div().pl(px(108.)).py_1().child(
+                        hint(label, cx)
+                            .text_size(px(12. * scale))
+                            .whitespace_normal(),
+                    ),
+                );
             }
-            rows = rows.child(self.timeline_row(*index, entry, before, cx));
+            let group = group.child(self.timeline_row(batch, before, cx));
+            rows = rows.child(group.children(self.event_link(task, batch[0].0, entry, cx)));
         }
-        list.child(rows)
+        list.child(rows.vertical_scrollbar(&view.scroll))
     }
-    fn timeline_row(&self, index: usize, entry: &Entry, before: Option<u64>, cx: &Ctx) -> Button {
-        let open = self.timeline.open.contains(&index);
+    fn timeline_row(&self, batch: &[(usize, &Entry)], before: Option<u64>, cx: &Ctx) -> Button {
+        let (index, entry) = batch[0];
+        let scale = self.timeline.scale(cx);
+        let title = if batch.len() > 1 {
+            format!("{} · {} updates", entry.text, batch.len())
+        } else {
+            entry.text.clone()
+        };
+        let open = self.timeline.open.contains_key(&index);
         let color = color(entry.kind, cx);
         let strong = entry.kind != Kind::Progress;
+        let icon = match entry.kind {
+            Kind::Delegation => Icon::Users,
+            Kind::Decision => Icon::ShieldCheck,
+            Kind::Problem => Icon::CircleX,
+            Kind::Progress => Icon::Activity,
+        };
         let why = reason(entry);
         let mut body = div()
             .flex()
@@ -300,18 +491,20 @@ impl Ui {
             .child(
                 row()
                     .items_start()
+                    .when(scale > 1.3, |r| r.flex_col_reverse().gap_1())
                     .child(
                         div()
-                            .flex_1()
+                            .when(scale <= 1.3, |d| d.flex_1())
+                            .when(scale > 1.3, |d| d.w_full())
                             .min_w_0()
                             .whitespace_normal()
                             .when(strong, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(entry.text.clone()),
+                            .child(title.clone()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(11.))
+                            .text_size(px(11. * scale))
                             .text_color(color)
                             .child(entry.kind.label()),
                     ),
@@ -319,16 +512,19 @@ impl Ui {
         if let Some(why) = &why {
             body = body.child(
                 hint(why.clone(), cx)
+                    .text_size(px(12. * scale))
                     .whitespace_normal()
                     .when(!open, |d| d.line_clamp(2)),
             );
         }
+        let mut details = String::new();
         if open {
-            let mut more = vec![
-                local(entry.at)
-                    .strftime("%-d %B %Y, %H:%M:%S %Z")
-                    .to_string(),
-            ];
+            let mut more = vec![format!(
+                "{} {} {}",
+                day(entry.at),
+                clock(entry.at),
+                local(entry.at).strftime("%Z")
+            )];
             if let Some(before) = before {
                 let gap = entry.at.saturating_sub(before);
                 more.push(format!(
@@ -340,17 +536,35 @@ impl Ui {
                 more.push(reason.source.label().into());
             }
             more.extend(entry.detail.clone());
+            if let Some(worker) = entry.worker.and_then(|id| self.view.state.workers.get(&id))
+                && worker.config.adapter == CODEX
+            {
+                more.push(format!(
+                    "Account · {}",
+                    self.account_name(worker.config.account.as_deref())
+                ));
+            }
             more.push(format!("Event {}", entry.event));
-            body = body.child(hint(more.join(" · "), cx).whitespace_normal());
+            for (_, update) in &batch[1..] {
+                more.push(format!("{} · Event {}", clock(update.at), update.event));
+            }
+            details = more.join(" · ");
+            body = body.child(
+                hint(details.clone(), cx)
+                    .text_size(px(12. * scale))
+                    .whitespace_normal(),
+            );
         }
         let label = format!(
-            "{} {} {}. {}",
+            "{} {} {}. {} {details}",
             clock(entry.at),
             entry.kind.label(),
-            entry.text,
+            title,
             why.unwrap_or_default()
         );
-        control(format!("timeline-row-{index}"), label, cx)
+        let button = control(format!("timeline-row-{index}"), label, cx);
+        button
+            .aria_expanded(open)
             .w_full()
             .flex()
             // The line must reach the next row without gaps.
@@ -360,22 +574,27 @@ impl Ui {
             .rounded_md()
             .child(
                 div()
-                    .w(px(62.))
+                    .w(px(scale
+                        * if mandoor::platform::twelve_hour_clock() {
+                            85.
+                        } else {
+                            62.
+                        }))
                     .flex_shrink_0()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(11.5))
+                    .text_size(px(11.5 * scale))
                     .text_color(cx.theme().muted_foreground)
                     .child(clock(entry.at)),
             )
             .child(
                 div()
                     .relative()
-                    .w(px(9.))
+                    .w(px(18.))
                     .flex_shrink_0()
                     .child(
                         div()
                             .absolute()
-                            .left(px(4.))
+                            .left(px(8.5))
                             .top_0()
                             .bottom_0()
                             .w(px(1.))
@@ -384,16 +603,20 @@ impl Ui {
                     .child(
                         div()
                             .absolute()
-                            .top(px(5.))
-                            .size(px(9.))
-                            .rounded_full()
-                            .bg(color),
+                            .top(px(1.))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(color)
+                            .bg(cx.theme().popover)
+                            .child(icon),
                     ),
             )
             .child(body)
             .on_click(cx.listener(move |ui, _, _, cx| {
-                if !ui.timeline.open.remove(&index) {
-                    ui.timeline.open.insert(index);
+                if ui.timeline.open.remove(&index).is_none() {
+                    ui.timeline.open.insert(index, cx.focus_handle());
                 }
                 cx.notify();
             }))

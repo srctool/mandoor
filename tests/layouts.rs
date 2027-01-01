@@ -98,10 +98,6 @@ workers_dir: roles
         .unwrap();
     check_shared();
     let draft = Draft {
-        release: false,
-        attachments: vec![],
-        repository: None,
-        mode: Default::default(),
         project: id,
         description: "Private task".into(),
         work: vec![Work {
@@ -111,6 +107,7 @@ workers_dir: roles
             },
             ..Default::default()
         }],
+        ..Default::default()
     };
     engine
         .commit(&paths, |e| {
@@ -140,7 +137,7 @@ fn git_coordinator_updates_only_after_validation_and_exports_nothing() {
     use mandoor::{checkout, config::Settings};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let shared = repo(&root, "rules");
+    let shared = repo(&root, "rules with spaces");
     fs::create_dir(shared.join("roles")).unwrap();
     fs::write(shared.join("roles/qa.md"), "# QA\nFirst version").unwrap();
     fs::write(shared.join("agent.md"), "Shared rules").unwrap();
@@ -153,8 +150,11 @@ workers_dir: roles
 ";
     fs::write(shared.join("coordinator.yaml"), manifest).unwrap();
     commit(&shared);
-    let slashes = shared.display().to_string().replace('\\', "/");
-    let url = format!("file:///{}", slashes.trim_start_matches('/'));
+    // Canonical Windows folders have a verbatim prefix. It is not a URL
+    // component. Also exercise escaping for spaces in a local checkout.
+    let url = url::Url::from_file_path(&shared).unwrap().to_string();
+    assert!(url.ends_with("/rules%20with%20spaces"));
+    assert!(!url.contains('?'));
     let paths = Paths(root.join("profile"));
     paths.prepare().unwrap();
 
@@ -267,6 +267,7 @@ fn three_layouts_keep_independent_defaults_on_reopen() {
                 LocalRole {
                     name: "Tester".into(),
                     settings: WorkerSettings::default(),
+                    special: Default::default(),
                 },
             )]
             .into(),

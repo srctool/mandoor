@@ -1,16 +1,27 @@
+pub mod accounts;
 pub mod attachments;
 pub mod checkout;
 pub mod codex;
 pub mod config;
+pub mod criteria;
 pub mod engine;
+pub mod handoff;
 pub mod history;
-mod journal;
+pub mod interview;
+pub mod journal;
+pub mod kill;
+pub mod memory;
 pub mod mock;
 pub mod paths;
 pub mod platform;
 pub mod preflight;
 pub mod proposal;
+pub mod providers;
+pub mod replan;
 pub mod runtime;
+pub mod sounds;
+pub mod steer;
+pub mod suggest;
 pub mod timeline;
 #[cfg(any(test, feature = "desktop"))]
 pub mod updates;

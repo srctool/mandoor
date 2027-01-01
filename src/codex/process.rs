@@ -1,5 +1,5 @@
-//! Own one process tree for each read-only run. Never signal a PID from
-//! restored history. Attach the Windows job before delivering the prompt.
+//! Own one process tree for each read-only run. Signal a PID from restored
+//! history only if its start time still matches. Attach the Windows job before delivering the prompt.
 use std::{
     io,
     process::{Child, Command, ExitStatus},
@@ -157,7 +157,75 @@ impl Drop for Job {
     }
 }
 
-/// Query only. A recycled ID must never authorize a signal after a restart.
+/// When a process started, as the system reports it. A later process with the
+/// same ID has another value. On Windows the job ends with its runtime, so no
+/// process can be left to identify.
+pub(super) fn birth(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: the output buffer matches the requested flavor and size.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        // SAFETY: the system filled the whole structure.
+        let info = unsafe { info.assume_init() };
+        Some(format!(
+            "{}.{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name in parentheses can itself contain spaces and parentheses.
+        let ticks = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+        // Ticks count from the boot, so they repeat after the next one.
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(format!("{} {ticks}", boot.trim()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// End the process group a lost runtime left behind. Without proof that its
+/// leader is the recorded process, nothing is signalled.
+pub(super) fn stop_survivor(pid: u32, recorded: Option<&str>) -> bool {
+    #[cfg(unix)]
+    {
+        let group = pid as libc::pid_t;
+        if pid <= 1 || pid > i32::MAX as u32 || recorded.is_none() {
+            return false;
+        }
+        // SAFETY: the leader of this group still is the process that Mandoor
+        // started, and both calls take plain numbers.
+        unsafe {
+            birth(pid).as_deref() == recorded
+                && libc::getpgid(group) == group
+                && libc::kill(-group, libc::SIGKILL) == 0
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = (pid, recorded);
+        false
+    }
+}
+
+/// Query only. It never decides that a process may be signalled.
 pub(super) fn gone(pid: u32) -> bool {
     if pid <= 1 || pid > i32::MAX as u32 {
         return false;
@@ -187,5 +255,32 @@ pub(super) fn gone(pid: u32) -> bool {
             CloseHandle(handle);
             false
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_recorded_process_can_be_stopped_after_a_restart() {
+        let mut command = Command::new("sleep");
+        let mut owned = Owned::spawn(command.arg("30")).unwrap();
+        let pid = owned.child.id();
+        let recorded = birth(pid).unwrap();
+        assert_eq!(birth(pid), Some(recorded.clone()));
+        // Another process with this ID, an old journal, and a process that
+        // does not lead its group are all left alone.
+        assert!(!stop_survivor(pid, Some("1.000000")));
+        assert!(!stop_survivor(pid, None));
+        let mut member = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(!stop_survivor(member.id(), birth(member.id()).as_deref()));
+        assert!(member.try_wait().unwrap().is_none());
+        member.kill().unwrap();
+        member.wait().unwrap();
+        assert!(owned.try_wait().unwrap().is_none());
+        assert!(stop_survivor(pid, Some(&recorded)));
+        assert!(!owned.child.wait().unwrap().success());
+        assert!(!stop_survivor(pid, Some(&recorded)));
     }
 }

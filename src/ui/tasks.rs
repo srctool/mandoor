@@ -3,7 +3,7 @@ use gpui::component::switch::Switch;
 use mandoor::proposal;
 use mandoor::{engine::Task as Job, workspace};
 
-const SCENARIOS: [Scenario; 16] = [
+const SCENARIOS: [Scenario; 18] = [
     Scenario::Complete,
     Scenario::Input,
     Scenario::Approval,
@@ -20,9 +20,11 @@ const SCENARIOS: [Scenario; 16] = [
     Scenario::Flood,
     Scenario::Unknown,
     Scenario::Edit,
+    Scenario::Steps,
+    Scenario::SlowEdit,
 ];
 /// Accept the separators people type and the trailing slash of a folder.
-fn split_scope(text: &str) -> Vec<String> {
+pub(super) fn split_scope(text: &str) -> Vec<String> {
     text.split(',')
         .map(|part| part.trim().trim_end_matches('/').to_owned())
         .filter(|part| !part.is_empty())
@@ -31,7 +33,29 @@ fn split_scope(text: &str) -> Vec<String> {
 fn short(candidate: &str) -> &str {
     candidate.get(..12).unwrap_or(candidate)
 }
-fn release_panel(task: Id, candidate: String, cx: &Ctx) -> Div {
+pub(super) fn review_release(task: Id, project: &str, cx: &Ctx) -> Button {
+    button(
+        format!("review-release-{task}"),
+        "Review release",
+        false,
+        cx,
+        move |ui, _| ui.go(Page::Task(task)),
+    )
+    .accessibility_label(format!("Review release for task #{task} in {project}"))
+}
+
+fn release_panel(job: &Job, state: &State, candidate: String, cx: &Ctx) -> Div {
+    let task = job.id;
+    let project = &job.project_name;
+    let commit = job.combined.as_ref().map(|c| c.tip.as_str());
+    let missing = state.missing_reviews(job);
+    let checks = job
+        .workers
+        .iter()
+        .map(|id| &state.workers[id])
+        .filter(|w| w.replaced_by.is_none() && w.done() && w.review.is_some())
+        .map(|w| format!("{} #{}", w.config.name, w.id))
+        .collect::<Vec<_>>();
     let decide = |approved| {
         let candidate = candidate.clone();
         move |ui: &mut Ui, _: &mut Ctx| {
@@ -42,6 +66,16 @@ fn release_panel(task: Id, candidate: String, cx: &Ctx) -> Div {
             })
         }
     };
+    let label = |action: &str| {
+        let mut label = format!(
+            "{action} release for task #{task} in {project}, candidate {}",
+            short(&candidate)
+        );
+        if let Some(tip) = commit {
+            label.push_str(&format!(", combined commit {}", short(tip)));
+        }
+        label
+    };
     panel(cx)
         .border_color(tone(Status::WaitingApproval, cx))
         .child(
@@ -50,15 +84,25 @@ fn release_panel(task: Id, candidate: String, cx: &Ctx) -> Div {
                 .child(pad())
                 .child(tag(Status::WaitingApproval, cx)),
         )
-        .child(format!("Candidate {}", short(&candidate)))
+        .child(match commit {
+            Some(tip) => format!("Candidate {} · Combined commit {}", short(&candidate), short(tip)),
+            None => format!("Candidate {}", short(&candidate)),
+        })
+        .when(!checks.is_empty(), |p| p.child(hint(
+            format!("Simulated checks on this commit · {}", checks.join(", ")), cx
+        ).whitespace_normal()))
         .child(hint(
             "Review the results below. Your decision applies to this candidate only and publishes nothing.",
             cx,
         ))
+        .when(!missing.is_empty(), |p| p.child(hint(
+            format!("No recorded input revision for checks {missing:?}. Reject this candidate and run a new task."),
+            cx
+        ).text_color(cx.theme().warning)))
         .child(
             row()
-                .child(button("release-approve", "Approve", true, cx, decide(true)))
-                .child(button("release-reject", "Reject", false, cx, decide(false))),
+                .when(missing.is_empty(), |r| r.child(button("release-approve", "Approve", true, cx, decide(true)).accessibility_label(label("Approve"))))
+                .child(button("release-reject", "Reject", false, cx, decide(false)).accessibility_label(label("Reject"))),
         )
 }
 pub(super) fn optional(s: String) -> Option<String> {
@@ -69,6 +113,12 @@ impl Ui {
     pub(super) fn pick_project(&mut self, id: Id) {
         self.pickers.remove(&choices::Field::Roles);
         self.new_project = id;
+        self.memory = Default::default();
+        self.remember = false;
+        self.criteria.clear();
+        self.criterion = None;
+        self.required.clear();
+        self.questions.clear();
         self.checks.clear();
         self.work.clear();
         self.release = false;
@@ -91,10 +141,13 @@ impl Ui {
                 })
             }
         }
-        self.fields.retain(|k, _| k == "description");
+        self.fields
+            .retain(|k, _| k == "description" || k.starts_with("answer"));
     }
     pub(super) fn choose_mode(&mut self, mode: RunMode) {
-        if let Some((id, _, _)) = self.review.take() {
+        if let Some((id, _, _)) = self.review.take()
+            && id != LOCAL_PREVIEW
+        {
             self.send(Cmd::DiscardReview(id));
         }
         self.run_mode = mode;
@@ -156,6 +209,8 @@ impl Ui {
             "Combined"
         } else if w.needs_consent() {
             "Waiting for your decision"
+        } else if self.view.state.waiting_for_merge(w).is_some() {
+            "Queued for integration"
         } else if w.merging() {
             "Combining"
         } else {
@@ -172,6 +227,12 @@ impl Ui {
         if !workspace.files.is_empty() {
             info = info.child(hint(
                 format!("Changed · {}", workspace.files.join(", ")),
+                cx,
+            ));
+        }
+        if let Some(owner) = self.view.state.waiting_for_merge(w) {
+            info = info.child(hint(
+                format!("Waiting for worker #{owner} to finish integration"),
                 cx,
             ));
         }
@@ -210,6 +271,7 @@ impl Ui {
         let place = match &workspace.place {
             Place::Open => format!("Worktree · {}", tree.path.display()),
             Place::Removing => "Removing its worktree".into(),
+            Place::Discarding { .. } => "Deleting its changes".into(),
             Place::Kept(reason) => format!("Worktree · {}. {reason}", tree.path.display()),
             Place::Removed => "Worktree removed".into(),
         };
@@ -265,6 +327,7 @@ impl Ui {
         for (i, job) in work.iter_mut().enumerate() {
             if self.run_mode.read_only() {
                 job.scenario = Scenario::Complete;
+                job.proposed = None;
                 job.after.clear();
             }
             let assignment = &mut job.assignment;
@@ -297,7 +360,16 @@ impl Ui {
             work,
             release: self.release && !self.run_mode.read_only(),
             attachments: self.attachments.clone(),
-            repository: None,
+            without: self.memory.without.clone(),
+            no_memory: self.memory.off,
+            remember: self.remember,
+            criteria: if self.run_mode == RunMode::Task {
+                self.criteria.clone()
+            } else {
+                vec![]
+            },
+            required: self.required.clone(),
+            ..Default::default()
         })
     }
     pub(super) fn submit_prompt(&mut self, cx: &mut Ctx) {
@@ -313,6 +385,54 @@ impl Ui {
         } else {
             Cmd::Preview(draft)
         });
+    }
+    /// Show the changed prompt. Unlike a submit, this never starts Ask or Plan.
+    /// Roles that fit the files of a work item better. The user decides.
+    fn suggested_roles(&self, cx: &Ctx) -> Option<Div> {
+        if self.suggestions.is_empty() {
+            return None;
+        }
+        let mut body = panel(cx).child(heading("Suggested workers"));
+        for s in &self.suggestions {
+            let Some(item) = self.work.get(s.work) else {
+                continue;
+            };
+            let (work, role) = (s.work, s.role.clone());
+            let current = item.assignment.role.clone();
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .child(format!(
+                        "{} → {} · found {}",
+                        self.item_name(s.work),
+                        s.name,
+                        s.evidence.display()
+                    ))
+                    .child(pad())
+                    .child(button(
+                        format!("use-role-{work}"),
+                        format!("Use {}", s.name),
+                        false,
+                        cx,
+                        move |ui, cx| {
+                            // The list may have changed since the review.
+                            if let Some(item) = ui.work.get_mut(work)
+                                && item.assignment.role == current
+                            {
+                                item.assignment.role = role.clone();
+                            }
+                            ui.suggestions.clear();
+                            ui.review_again(cx);
+                        },
+                    )),
+            );
+        }
+        Some(body)
+    }
+    pub(super) fn review_again(&mut self, cx: &mut Ctx) {
+        if let Some(draft) = self.task_draft(cx) {
+            self.send(Cmd::Preview(draft));
+        }
     }
     pub(super) fn start_reviewed(&mut self) {
         if self.review_ready()
@@ -330,9 +450,14 @@ impl Ui {
         let mut outputs = vec![];
         let mut proposal = None;
         for id in &task.workers {
+            if self.view.state.workers[id].replaced_by.is_some() {
+                continue;
+            }
             let (text, items) = proposal::split(&self.view.state.workers[id].progress.message);
             outputs.push(text);
-            proposal = proposal.or(items.map(str::to_owned));
+            if task.mode == RunMode::Plan && task.proposer() == Some(*id) {
+                proposal = items.map(str::to_owned);
+            }
         }
         let outputs = outputs.join("\n");
         self.go(Page::New);
@@ -347,13 +472,27 @@ impl Ui {
             .zip(self.view.coordinator.as_ref())
             .map(|(p, c)| p.enabled_roles(c).into_iter().collect())
             .unwrap_or_default();
-        match proposal.map(|items| proposal::parse(&items, &roles)) {
-            Some(Ok(work)) => {
+        let proposed = proposal
+            .map(|items| Ok((proposal::parse(&items, &roles)?, proposal::results(&items)?)));
+        match proposed {
+            Some(Ok((mut work, criteria))) => {
+                self.criteria = criteria;
+                if let Some(worker) = task.proposer()
+                    && !task.roles.is_empty()
+                {
+                    for (index, job) in work.iter_mut().enumerate() {
+                        job.proposed = Some(proposal::Source {
+                            plan: task.id,
+                            worker,
+                            item: index + 1,
+                        });
+                    }
+                }
                 self.work = work;
                 self.assignments_open = true;
             }
             // The plan itself is still in the prompt.
-            Some(Err(err)) => {
+            Some(Err::<_, anyhow::Error>(err)) => {
                 self.error = Some(format!("The proposed work items were not used. {err:#}"))
             }
             None => {}
@@ -406,11 +545,15 @@ impl Ui {
                 .aria_toggled(choice(mode == self.run_mode)),
             );
         }
-        if let Some((_, draft, resolved)) = &self.review {
+        let interview = self.interview(window, cx);
+        if let Some((id, draft, resolved)) = &self.review {
+            let local = *id == LOCAL_PREVIEW;
             let external = resolved.iter().any(|r| r.adapter == CODEX);
             let mut body = col()
                 .child(modes)
-                .child(heading(if external {
+                .child(heading(if local {
+                    "Local preview · Nothing will be sent"
+                } else if external {
                     "Review before sending to Codex"
                 } else {
                     "Review task · simulation"
@@ -426,31 +569,43 @@ impl Ui {
             }
             body = body
                 .children(self.attached(&draft.attachments, cx))
+                .child(self.readiness(cx))
+                .children(interview)
+                .children(self.reviewed_criteria(draft, cx))
+                .children(self.suggested_roles(cx))
+                .children(self.recalled_notes(cx))
                 .child(self.check_list(cx));
             if draft.release {
                 body = body.child(hint("Ends with your release decision.", cx));
             }
             for (r, job) in resolved.iter().zip(&draft.work) {
                 body = body
-                    .child(heading(if r.adapter == CODEX {
-                        format!("{:?} · Codex CLI", draft.mode)
-                    } else {
+                    .child(heading(
+                        if let Some(provider) =
+                            mandoor::providers::Provider::from_adapter(&r.adapter)
                         {
-                            let after: Vec<_> =
-                                job.after.iter().map(|i| self.item_name(*i)).collect();
-                            let wait = if after.is_empty() {
-                                "Starts at once".into()
-                            } else {
-                                format!("Waits for {}", after.join(", "))
-                            };
-                            let scope = if job.scope.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" · May change {}", job.scope.join(", "))
-                            };
-                            format!("{wait}{scope} · Scenario · {:?}", job.scenario)
-                        }
-                    }))
+                            format!("{:?} · {}", draft.mode, provider.label())
+                        } else if r.adapter == CODEX {
+                            format!("{:?} · Codex CLI", draft.mode)
+                        } else {
+                            {
+                                let after: Vec<_> =
+                                    job.after.iter().map(|i| self.item_name(*i)).collect();
+                                let wait = if after.is_empty() {
+                                    "Starts at once".into()
+                                } else {
+                                    format!("Waits for {}", after.join(", "))
+                                };
+                                let scope = if job.scope.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · May change {}", job.scope.join(", "))
+                                };
+                                format!("{wait}{scope} · Scenario · {:?}", job.scenario)
+                            }
+                        },
+                    ))
+                    .when_some(self.account_line(r, cx), |p, line| p.child(line))
                     .child(projects::effective(r, cx));
             }
             let actions = row().child(button("back", "Edit", false, cx, |v, _| {
@@ -506,6 +661,10 @@ impl Ui {
             ))
             .child(self.prompt_field(window, cx))
             .child(self.attachment_row(cx))
+            // What holds the start comes first.
+            .when(!self.checks.is_empty(), |d| {
+                d.child(self.readiness(cx)).children(interview)
+            })
             .child(heading("Project"))
             .child(projects)
             .child(hint(
@@ -563,6 +722,9 @@ impl Ui {
                     )),
             );
         }
+        if self.run_mode == RunMode::Task {
+            body = body.child(self.criteria_editor(window, cx));
+        }
         if self.assignments_open {
             for (i, job) in self.work.clone().into_iter().enumerate() {
                 let role = &job.assignment.role;
@@ -581,7 +743,7 @@ impl Ui {
                         cx,
                     )
                 });
-                let edits = job.scenario == Scenario::Edit;
+                let edits = job.scenario.edits();
                 let mut scenarios = row().flex_wrap();
                 for scenario in SCENARIOS {
                     scenarios = scenarios.child(
@@ -634,15 +796,9 @@ impl Ui {
                                     window,
                                     cx,
                                 ))
-                                .child(self.field(
-                                    &format!("model{i}"),
-                                    "Model (optional)",
-                                    &model,
-                                    false,
-                                    window,
-                                    cx,
-                                )),
+                                .child(self.model_field(models::Slot::Work(i), &model, window,cx)),
                         )
+                        .when_some(if self.run_mode.read_only() {self.account_choices(super::accounts::Target::Work(i),cx)} else {None},|d,choices|d.child(choices))
                         .child(self.field(
                             &format!("extra{i}"),
                             "Task-specific instructions",
@@ -700,16 +856,28 @@ impl Ui {
         let id = t.id;
         let mut statuses = row().flex_wrap();
         let mut seen = vec![];
+        let completed = self.view.state.matches(t, Status::Completed);
+        if self.view.state.awaiting_release(t) {
+            statuses = statuses.child(tag(Status::WaitingApproval, cx));
+        }
         for member in &t.workers {
-            let s = self.view.state.workers[member].status();
+            let w = &self.view.state.workers[member];
+            if w.replaced_by.is_some() {
+                continue;
+            }
+            let s = self.view.state.display_status(w);
+            if s == Status::Completed && !completed {
+                continue;
+            }
             if !seen.contains(&s) {
                 statuses = statuses.child(tag(s, cx));
                 seen.push(s);
             }
         }
-        panel(cx)
+        let mut card = panel(cx)
             .child(
                 row()
+                    .flex_wrap()
                     .child(heading(t.project_name.clone()))
                     .child(hint(
                         format!("{:?} #{id}   ·   {} workers", t.mode, t.workers.len()),
@@ -725,7 +893,19 @@ impl Ui {
                         move |v, _| v.go(Page::Task(id)),
                     )),
             )
-            .child(t.description.clone())
+            .child(t.description.clone());
+        if let Page::Tasks(Some(filter @ (Status::WaitingApproval | Status::WaitingInput))) =
+            self.page
+        {
+            card = card.child(self.request_links(t, filter, cx));
+        }
+        if self.page == Page::Tasks(Some(Status::Running)) {
+            let workers = t.workers.iter().map(|id| &self.view.state.workers[id]);
+            card = card
+                .children(workers.filter_map(|w| kill::off_track(w, cx)))
+                .child(row().child(kill::ask((id, None), false, cx)));
+        }
+        card
     }
     pub(super) fn tasks(&self, filter: Option<Status>, cx: &Ctx) -> Div {
         let mut list = col();
@@ -798,7 +978,7 @@ impl Ui {
         for w in self.view.state.workers.values().rev() {
             let task = w.task;
             let worker = w.id;
-            let label = if w.progress.request.is_some() {
+            let label = if w.progress.request.is_some() || w.needs_consent() {
                 "Review request"
             } else {
                 "View task"
@@ -844,17 +1024,18 @@ impl Ui {
                             )))
                             .child(pad())
                             .when(recovered, |line| line.child(hint("Recovered", cx)))
-                            .child(tag(w.status(), cx)),
+                            .child(tag(self.view.state.display_status(w), cx)),
                     )
                     .when_some(w.backend_session.clone(), |p, session| {
                         p.child(hint(format!("Codex thread · {session}"), cx))
                     })
+                    .when_some(self.account_line(&w.config, cx), |p, line| p.child(line))
                     .when_some(self.session_info(worker, cx), |p, line| p.child(line))
                     .child(proposal::split(&w.progress.message).0)
                     .child(actions.child(button(
                         format!("session-{worker}"),
                         label,
-                        w.progress.request.is_some(),
+                        w.progress.request.is_some() || w.needs_consent(),
                         cx,
                         move |v, _| v.open_worker(task, worker),
                     ))),
@@ -866,6 +1047,28 @@ impl Ui {
         let Some(task) = self.view.state.tasks.get(&id).cloned() else {
             return col().child(goto("All Tasks", Page::Tasks(None), cx));
         };
+        if let Some(worker) = self.switching
+            && let Some((token, draft, configs)) = &self.review
+            && let Some(w) = self.view.state.workers.get(&worker)
+            && let Some(next) = configs.first()
+        {
+            let changed = !self.view.state.can_switch(w) || self.view.generation != *token;
+            return col().child(heading(format!("Review account change · {:?} #{} · {}",task.mode,id,task.project_name)))
+                .child(format!("{} #{} · {} → {}",w.config.name,worker,self.account_name(w.config.account.as_deref()),self.account_name(next.account.as_deref())))
+                .child(hint("This starts a new attempt with the same instructions. Other workers keep their accounts.",cx))
+                .child(draft.description.clone())
+                .child(self.codex_review(cx))
+                .child(self.check_list(cx))
+                .child(projects::effective(next,cx))
+                .when(changed,|d|d.child(hint("The task changed. Return to task details and check its status.",cx)))
+                .child(row().child(button("back-account","Back",false,cx, |ui,_|{
+                    if let Some((id,_,_))=ui.review.take(){ui.send(Cmd::DiscardReview(id));}
+                    ui.switching=None;
+                })).when(!changed && self.review_ready(),|d|d.child(button("launch-account","Switch & send to Codex",true,cx,|ui,_|ui.start_reviewed()))));
+        }
+        if let Some(inspected) = self.inspected_event(&task, window, cx) {
+            return inspected;
+        }
         let mut line = row()
             .child(heading(format!(
                 "{:?} #{}  ·  {}",
@@ -882,14 +1085,36 @@ impl Ui {
                 v.send(Cmd::Cancel(id))
             }));
         }
+        let after_kill = self.after_kill(&task, window, cx);
+        let steering = self.steering_panel(id, window, cx);
+        let criteria = self.task_criteria(&task, window, cx);
+        let replan = self.replan_panel(&task, window, cx);
+        let killable = |id| self.view.state.workers[id].can_kill();
+        if task.workers.iter().any(killable) {
+            line = line.child(kill::ask((id, None), false, cx));
+        }
         let mut list = col()
             .child(line)
+            .children(self.kill_panel((id, None), cx))
+            .children(after_kill)
+            .child(
+                row()
+                    .flex_wrap()
+                    .children(steer::controls(&self.view.state, (id, None), cx))
+                    .children(self.replan_button(&task, cx)),
+            )
+            .children(steering)
+            .children(replan)
+            .children(criteria)
+            .children(self.updates(&task, cx))
             .child(task.description.clone())
             .when_some(self.timeline_summary(&task), |list, text| list.child(text))
             .children(self.attached(&task.attachments, cx));
         if self.view.state.awaiting_release(&task) {
             match self.view.state.candidate(&task) {
-                Ok(candidate) => list = list.child(release_panel(id, candidate, cx)),
+                Ok(candidate) => {
+                    list = list.child(release_panel(&task, &self.view.state, candidate, cx))
+                }
                 Err(err) => list = list.child(hint(format!("Candidate unavailable · {err:#}"), cx)),
             }
         } else if let Some(decision) = &task.decision {
@@ -906,7 +1131,32 @@ impl Ui {
                 cx,
             ));
         } else if task.release {
-            list = list.child(hint("Ends with your release decision.", cx));
+            let failed = task
+                .workers
+                .iter()
+                .map(|id| &self.view.state.workers[id])
+                .filter(|w| {
+                    w.replaced_by.is_none()
+                        && w.review.is_some()
+                        && matches!(w.status(), Status::Failed | Status::Cancelled)
+                })
+                .map(|w| format!("{} #{}", w.config.name, w.id))
+                .collect::<Vec<_>>();
+            list = if failed.is_empty() {
+                list.child(hint("Ends with your release decision.", cx))
+            } else {
+                list.child(
+                    hint(
+                        format!(
+                            "Release blocked · Retry these checks after inspection · {}",
+                            failed.join(", ")
+                        ),
+                        cx,
+                    )
+                    .text_color(cx.theme().warning)
+                    .whitespace_normal(),
+                )
+            };
         }
         if let Some(folder) = &task.history {
             let keeps = |p: &Project| p.history == task.history;
@@ -942,6 +1192,25 @@ impl Ui {
                 ui.carry(&source)
             })));
         }
+        if self.view.state.matches(&task, Status::Completed)
+            && self.view.state.projects.contains_key(&task.project)
+        {
+            let (project, id) = (task.project, task.id);
+            list = list.child(
+                row()
+                    .child(button(
+                        "remember",
+                        "Remember a decision",
+                        false,
+                        cx,
+                        move |ui, _| ui.open_memory(project, Some(id)),
+                    ))
+                    .child(hint(
+                        "Saves a private note for later prompts in this project",
+                        cx,
+                    )),
+            );
+        }
         if let Some(combined) = &task.combined {
             let branch = workspace::tree(&self.paths, task.id, None).branch;
             let merged = task
@@ -973,196 +1242,218 @@ impl Ui {
         let timeline = self.timeline_panel(&task, cx);
         let mut workers = task.workers;
         let multiple = workers.len() > 1;
-        workers.sort_by_key(|id| Some(*id) != self.selected_worker);
+        workers.sort_by_key(|id| {
+            let worker = &self.view.state.workers[id];
+            if Some(*id) == self.selected_worker {
+                0
+            } else if worker.replaced_by.is_some() {
+                4
+            } else if matches!(
+                self.view.state.display_status(worker),
+                Status::WaitingApproval | Status::WaitingInput
+            ) {
+                1
+            } else if worker.visible() {
+                2
+            } else {
+                3
+            }
+        });
         for worker in workers {
-            let w = self.view.state.workers[&worker].clone();
-            let waiting = self.view.state.waits_for(&w);
-            let queued_behind = w.status() == Status::Queued && !waiting.is_empty();
-            let mut card = panel(cx)
-                .when(self.selected_worker == Some(worker), |d| {
-                    d.border_color(tone(w.status(), cx))
-                })
-                .child(
-                    row()
-                        .child(heading(format!("{}  #{}", w.config.name, w.id)))
-                        .child(hint(
-                            format!(
-                                "{} / {}   ·   Session {}",
-                                w.config.agent, w.config.model, w.session
-                            ),
-                            cx,
-                        ))
-                        .child(pad())
-                        .child(tag(w.status(), cx)),
-                )
-                .when_some(self.session_info(worker, cx), |p, line| p.child(line))
-                .when(!queued_behind, |card| {
-                    let (text, items) = proposal::split(&w.progress.message);
-                    card.child(text).when(items.is_some(), |card| {
-                        card.child(hint(
-                            "Includes proposed work items. Draft task opens them for editing.",
-                            cx,
-                        ))
-                    })
-                });
-            if queued_behind {
-                let names: Vec<_> = waiting
-                    .iter()
-                    .map(|w| format!("{} #{}", w.config.name, w.id))
-                    .collect();
-                let names = names.join(", ");
-                card = card.child(if self.view.state.held(&w) {
-                    hint(
-                        format!(
-                            "Held by {names}. Retry the work that ended or cancel this worker."
-                        ),
-                        cx,
-                    )
-                    .text_color(cx.theme().warning)
-                } else {
-                    hint(format!("Waits for {names}"), cx)
-                });
-            }
-            if let Some(next) = w.replaced_by {
-                card = card.child(hint(format!("Retried as #{next}"), cx));
-            }
-            if self.view.state.can_retry(&w) {
-                let open = self.reassign == Some(worker);
-                let mut actions = row().flex_wrap().child(button(
-                    format!("retry-{worker}"),
-                    "Retry",
-                    false,
-                    cx,
-                    move |ui, _| ui.send(Cmd::Retry(worker)),
-                ));
-                if w.assignment.is_some() {
-                    actions = actions.child(
-                        button(
-                            format!("reassign-{worker}"),
-                            "Choose another role",
-                            open,
-                            cx,
-                            move |ui, _| ui.reassign = (!open).then_some(worker),
-                        )
-                        .aria_toggled(choice(open)),
-                    );
-                }
-                card = card.child(actions);
-                if open {
-                    card = card.child(self.role_choices(&w, cx));
-                }
-            }
-            if let Some(line) = self.workspace_info(&w, cx) {
-                card = card.child(line);
-            }
-            let received = self.view.state.handoffs(&w);
-            if !received.is_empty() {
-                let from: Vec<_> = received
-                    .iter()
-                    .map(|w| format!("{} #{}", w.config.name, w.id))
-                    .collect();
-                card = card.child(hint(format!("Handoffs · {}", from.join(", ")), cx));
-            }
-            if multiple && w.can_cancel() {
-                let session = w.session;
-                card = card.child(row().child(button(
-                    format!("cancel-worker-{worker}"),
-                    "Cancel worker",
-                    false,
-                    cx,
-                    move |ui, _| ui.send(Cmd::CancelWorker { worker, session }),
-                )));
-            }
-            if w.status() == Status::Failed && !w.progress.acknowledged {
-                card = card.child(row().child(button(
-                    format!("ack{worker}"),
-                    "Acknowledge failure",
-                    false,
-                    cx,
-                    move |v, _| v.send(Cmd::Acknowledge(worker)),
-                )));
-            }
-            if w.status() == Status::Interrupted
-                && w.config.adapter == CODEX
-                && let Some(pid) = w.backend_pid
-            {
-                card=card.child(hint(format!("Process {pid} · Closing this attempt records a failure and releases capacity only if the process has ended."),cx))
-                    .child(button(format!("verify-stop-{worker}"),"Verify stop & mark failed",false,cx,move |ui,_|ui.send(Cmd::CloseInterrupted(worker))));
-            }
-            if self.view.state.can_resume(&w) {
-                card = card.child(button(
-                    format!("resume{worker}"),
-                    "Resume simulation",
-                    false,
-                    cx,
-                    move |v, _| v.send(Cmd::Resume(worker)),
-                ));
-            }
-            if let Some(r) = w.progress.request {
-                let request = r.id;
-                let session = w.session;
-                let answer = move |answer| {
-                    Cmd::Reply(Reply {
-                        worker,
-                        session,
-                        request,
-                        answer,
-                    })
-                };
-                card = card.child(hint(
-                    format!(
-                        "Request #{request}  ·  Waiting {}s",
-                        runtime::now().saturating_sub(r.created) / 1000
-                    ),
-                    cx,
-                ));
-                if matches!(r.kind, Kind::Approval | Kind::Confirmation) {
-                    let approval = r.kind == Kind::Approval;
-                    card = card.child(
-                        row()
-                            .child(button(
-                                format!("approve{request}"),
-                                if approval { "Approve" } else { "Confirm" },
-                                true,
-                                cx,
-                                move |v, _| v.send(answer(Answer::Decision(true))),
-                            ))
-                            .child(button(
-                                format!("reject{request}"),
-                                if approval { "Reject" } else { "Decline" },
-                                false,
-                                cx,
-                                move |v, _| v.send(answer(Answer::Decision(false))),
-                            )),
-                    );
-                } else if matches!(r.kind, Kind::Single | Kind::Multiple) {
-                    card = card.child(self.picker(choices::Field::Answer(request), window, cx));
-                    if !self.answer_values(request, cx).is_empty() {
-                        card = card.child(button(
-                            format!("submit{request}"),
-                            "Submit & resume",
-                            true,
-                            cx,
-                            move |v, cx| {
-                                v.send(answer(Answer::Choice(v.answer_values(request, cx))))
-                            },
-                        ));
-                    }
-                } else if matches!(r.kind, Kind::Text | Kind::Clarification) {
-                    let key = format!("answer{request}");
-                    card = card
-                        .child(self.field(&key, "Response", "", true, window, cx))
-                        .child(button(
-                            format!("submit{request}"),
-                            "Submit & resume",
-                            true,
-                            cx,
-                            move |v, cx| v.send(answer(Answer::Text(v.val(&key, cx)))),
-                        ));
-                }
-            }
-            list = list.child(card)
+            list = list.child(self.worker_card(worker, multiple, window, cx));
         }
         list.child(timeline)
+    }
+
+    pub(super) fn worker_card(
+        &mut self,
+        worker: Id,
+        multiple: bool,
+        window: &mut Window,
+        cx: &mut Ctx,
+    ) -> Div {
+        let w = self.view.state.workers[&worker].clone();
+        let waiting = self.view.state.waits_for(&w);
+        let queued_behind = w.status() == Status::Queued && !waiting.is_empty();
+        let mut card = panel(cx)
+            .when(self.selected_worker == Some(worker), |d| {
+                d.border_color(tone(self.view.state.display_status(&w), cx))
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(heading(format!("{}  #{}", w.config.name, w.id)).whitespace_normal())
+                    .child(hint(
+                        format!(
+                            "{} / {}   ·   Session {}",
+                            w.config.agent, w.config.model, w.session
+                        ),
+                        cx,
+                    ))
+                    .child(pad())
+                    .child(kill::status(&self.view.state, &w, cx)),
+            )
+            .when_some(self.account_line(&w.config, cx), |p, line| p.child(line))
+            .when_some(self.switch_options(&w, cx), |p, line| p.child(line))
+            .when_some(self.session_info(worker, cx), |p, line| p.child(line))
+            .when(!queued_behind && w.progress.request.is_none(), |card| {
+                let (text, items) = proposal::split(&w.progress.message);
+                card.child(text).when(items.is_some(), |card| {
+                    card.child(hint(
+                        "Includes proposed work items. Draft task opens them for editing.",
+                        cx,
+                    ))
+                })
+            });
+        if queued_behind {
+            let names: Vec<_> = waiting
+                .iter()
+                .map(|w| format!("{} #{}", w.config.name, w.id))
+                .collect();
+            let names = names.join(", ");
+            card = card.child(if let Some(blocker) = self.view.state.blocker(&w) {
+                hint(
+                    format!(
+                        "Held by {} #{}. Retry that work or cancel this worker.",
+                        blocker.config.name, blocker.id
+                    ),
+                    cx,
+                )
+                .text_color(cx.theme().warning)
+            } else {
+                hint(format!("Waits for {names}"), cx)
+            });
+        }
+        if let Some(check) = &w.review {
+            let label = if w.done() {
+                "Verified combined commit"
+            } else if check.submitted.is_some() {
+                "Result pending Git verification"
+            } else {
+                "Assigned combined commit"
+            };
+            card = card.child(hint(format!("{label} · {}", short(&check.commit)), cx));
+        }
+        if let Some(next) = w.replaced_by {
+            card = card.child(hint(format!("Replaced by #{next}"), cx));
+        }
+        if let Some(old) = self.view.state.updates_left_behind(&w) {
+            card = card.child(
+                hint(
+                    format!(
+                        "Updates to #{old} were not sent here. Send them again if they still apply."
+                    ),
+                    cx,
+                )
+                .text_color(cx.theme().warning),
+            );
+        }
+        if let Some(point) = &w.checkpoint {
+            let steps = point.steps.len();
+            card = card.child(hint(
+                format!(
+                    "Continued from {} #{} after {steps} finished step(s) · Commit {}",
+                    point.agent,
+                    point.source,
+                    short(&point.commit)
+                ),
+                cx,
+            ));
+        }
+        if self.view.state.can_retry(&w) {
+            let open = self.reassign == Some(worker);
+            let mut actions = row().flex_wrap().child(button(
+                format!("retry-{worker}"),
+                "Retry",
+                false,
+                cx,
+                move |ui, _| ui.send(Cmd::Retry(worker)),
+            ));
+            if w.assignment.is_some() {
+                actions = actions.child(
+                    button(
+                        format!("reassign-{worker}"),
+                        "Choose another role",
+                        open,
+                        cx,
+                        move |ui, _| ui.reassign = (!open).then_some(worker),
+                    )
+                    .aria_toggled(choice(open)),
+                );
+            }
+            if self.view.state.can_hand_off(&w) {
+                actions = actions.child(self.handoff_toggle(worker, cx));
+            }
+            card = card.child(actions);
+            if open {
+                card = card.child(self.role_choices(&w, cx));
+            }
+            card = card.children(self.handoff_panel(&w, cx));
+        }
+        if let Some(line) = self.workspace_info(&w, cx) {
+            card = card.child(line);
+        }
+        let received = self.view.state.handoffs(&w);
+        if !received.is_empty() {
+            let from: Vec<_> = received
+                .iter()
+                .map(|w| format!("{} #{}", w.config.name, w.id))
+                .collect();
+            card = card.child(hint(format!("Handoffs · {}", from.join(", ")), cx));
+        }
+        let mut controls = row().flex_wrap();
+        if multiple && w.can_cancel() {
+            let session = w.session;
+            controls = controls.child(button(
+                format!("cancel-worker-{worker}"),
+                "Cancel worker",
+                false,
+                cx,
+                move |ui, _| ui.send(Cmd::CancelWorker { worker, session }),
+            ));
+        }
+        if multiple {
+            let target = (w.task, Some(worker));
+            controls = controls.children(steer::controls(&self.view.state, target, cx));
+        }
+        if (multiple || w.killed.is_some() || !w.off_track.is_empty()) && w.can_kill() {
+            let target = (w.task, Some(worker));
+            controls = controls.child(kill::ask(target, w.killed.is_some(), cx));
+            card = card
+                .children(kill::off_track(&w, cx))
+                .child(controls)
+                .children(self.kill_panel(target, cx));
+        } else {
+            card = card.child(controls);
+        }
+        if self.view.state.display_status(&w) == Status::Failed && !w.progress.acknowledged {
+            card = card.child(row().child(button(
+                format!("ack{worker}"),
+                "Acknowledge failure",
+                false,
+                cx,
+                move |v, _| v.send(Cmd::Acknowledge(worker)),
+            )));
+        }
+        if w.status() == Status::Interrupted
+            && w.config.adapter == CODEX
+            && let Some(pid) = w.backend_pid
+        {
+            card=card.child(hint(format!("Process {pid} · Closing this attempt records a failure and releases capacity only if the process has ended."),cx))
+                    .child(button(format!("verify-stop-{worker}"),"Verify stop & mark failed",false,cx,move |ui,_|ui.send(Cmd::CloseInterrupted(worker))));
+        }
+        if self.view.state.can_resume(&w) {
+            card = card.child(row().child(button(
+                format!("resume{worker}"),
+                "Resume simulation",
+                false,
+                cx,
+                move |v, _| v.send(Cmd::Resume(worker)),
+            )));
+        }
+        if let Some(request) = &w.progress.request {
+            card = card.child(self.request_controls(&w, request, window, cx));
+        }
+        card
     }
 }

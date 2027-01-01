@@ -128,6 +128,25 @@ fn scopes_cover_whole_path_parts() {
     assert!(!worktree::overlap(&scope, &list(&["src/apis", "docs"])));
 }
 
+/// Run a real quoted check without depending on ping, sleep or a particular
+/// runtime startup speed. All markers are siblings of the combined tree.
+fn check_program(dir: &Path) -> String {
+    let exe = dir.join(format!("merge check{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "tests/fixtures/merge_check.rs", "-o"])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = mandoor::platform::command_path(&exe).unwrap();
+    #[cfg(windows)]
+    return format!(r#""{path}""#);
+    #[cfg(unix)]
+    format!("'{}'", path.replace("'", r#"'\''"#))
+}
+
 #[test]
 fn a_merge_that_fails_its_check_is_undone() {
     let dir = tempfile::tempdir().unwrap();
@@ -145,7 +164,15 @@ fn a_merge_that_fails_its_check_is_undone() {
         else {
             panic!()
         };
-        worktree::check(&repo, &combined, &base, merged, command, limit)
+        worktree::check(
+            &repo,
+            &combined,
+            &base,
+            merged,
+            command,
+            limit,
+            &repo.join("never"),
+        )
     };
     let at = || git(&combined.path, &["rev-parse", "HEAD"]);
     let minute = Duration::from_secs(60);
@@ -159,20 +186,29 @@ fn a_merge_that_fails_its_check_is_undone() {
     assert_eq!(at(), base);
     assert!(!combined.path.join("a.txt").exists() && a.path.join("a.txt").exists());
     // A check that hangs ends together with the programs it started.
-    #[cfg(unix)]
-    {
-        let started = Instant::now();
-        let late = dir.path().join("late");
-        let hang = format!("(sleep 2; touch '{}') & sleep 30", late.display());
-        let Merge::Rejected(reason) = run(&hang, Duration::from_millis(600)).unwrap() else {
-            panic!()
-        };
-        assert!(reason.contains("did not finish"), "{reason}");
-        assert!(started.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(2300));
-        assert!(!late.exists());
-        assert_eq!(at(), base);
+    let markers = combined.path.parent().unwrap();
+    let hang = format!("{} hang", check_program(dir.path()));
+    let started = Instant::now();
+    let Merge::Rejected(reason) = run(&hang, Duration::from_secs(5)).unwrap() else {
+        panic!()
+    };
+    assert!(reason.contains("did not finish"), "{reason}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(markers.join("started").exists());
+    let lock = fs::File::options()
+        .write(true)
+        .open(markers.join("descendant.lock"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Err(err) = lock.try_lock() {
+        assert!(
+            Instant::now() < deadline,
+            "Descendant still holds the lock: {err}"
+        );
+        thread::sleep(Duration::from_millis(25));
     }
+    drop(lock);
+    assert_eq!(at(), base);
     // Files left behind would end up in the next merge, so they are refused.
     assert!(
         run("echo x> left.txt", minute)
@@ -247,9 +283,23 @@ fn interrupted_git_work_repeats_safely_and_never_loses_commits() {
     assert!(remove(&b).unwrap_err().to_string().contains("committed"));
     assert!(b.path.join("unsaved.txt").exists());
     fs::remove_file(b.path.join("unsaved.txt")).unwrap();
-    git(&repo, &["worktree", "lock", a.path.to_str().unwrap()]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            mandoor::platform::command_path(&a.path).unwrap(),
+        ],
+    );
     assert!(remove(&a).is_err());
-    git(&repo, &["worktree", "unlock", a.path.to_str().unwrap()]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "unlock",
+            mandoor::platform::command_path(&a.path).unwrap(),
+        ],
+    );
     for t in [&a, &b] {
         remove(t).unwrap();
         remove(t).unwrap();
@@ -311,8 +361,7 @@ fn until(paths: &Paths, what: &str, ready: impl Fn(&State) -> bool) -> State {
     }
 }
 
-#[test]
-fn parallel_writers_combine_recover_and_clean_up() {
+fn lab(check: &str) -> (tempfile::TempDir, PathBuf, Paths, Process, Id) {
     #[cfg(target_os = "macos")]
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
     #[cfg(not(target_os = "macos"))]
@@ -333,13 +382,12 @@ fn parallel_writers_combine_recover_and_clean_up() {
     fs::write(coordinator.join("agent.md"), "Work").unwrap();
     fs::write(
         coordinator.join("coordinator.yaml"),
-        "schema_version: 1\nname: Lab\ninstructions: agent.md\nrules: []\nworkers_dir: worker\nagents: []\n",
+        "schema_version: 1\nname: Lab\ninstructions: agent.md\nrules: []\nworkers_dir: worker\nagents:\n- {id: alpha, name: Alpha, adapter: mock, model: null}\n- {id: beta, name: Beta, adapter: mock, model: null}\nspecializations:\n  one: {parent: two}\n",
     )
     .unwrap();
-    unsafe { std::env::set_var("MANDOOR_DATA_DIR", &root) };
-    let paths = Paths::for_user().unwrap();
+    let paths = Paths(root.join(mandoor::paths::NAME));
     paths.prepare().unwrap();
-    let mut process = start(&paths);
+    let process = start(&paths);
     ask(&paths, Action::Select(coordinator));
     let project = ask(
         &paths,
@@ -349,15 +397,17 @@ fn parallel_writers_combine_recover_and_clean_up() {
             agent: Some(MOCK.into()),
             max_workers: Some(4),
             history: Some(notes.clone()),
-            // A passing check must not change the outcome below.
-            check: Some("git log -1".into()),
+            check: Some(check.into()),
             ..Default::default()
         }),
     )
     .saved
     .unwrap();
-    let before = checkout(&repo);
-    let job = |role: &str, scenario, after: &[usize]| Work {
+    (dir, repo, paths, process, project)
+}
+
+fn job(role: &str, scenario: Scenario, after: &[usize]) -> Work {
+    Work {
         assignment: mandoor::config::Assignment {
             role: role.into(),
             ..Default::default()
@@ -365,7 +415,13 @@ fn parallel_writers_combine_recover_and_clean_up() {
         scenario,
         after: after.to_vec(),
         scope: vec![],
-    };
+        proposed: None,
+    }
+}
+#[test]
+fn parallel_writers_combine_recover_and_clean_up() {
+    let (_dir, repo, paths, mut process, project) = lab("git log -1");
+    let before = checkout(&repo);
     // Two roles write in parallel. The third item repeats a role, so it
     // conflicts. The fourth needs all of them.
     let mut draft = Draft {
@@ -388,6 +444,8 @@ fn parallel_writers_combine_recover_and_clean_up() {
     fs::write(repo.join(".env"), "TOKEN=private-value").unwrap();
     fs::create_dir(repo.join("deps")).unwrap();
     fs::write(repo.join("deps/library"), "built").unwrap();
+    let direct = runtime::send(&paths, &Action::Launch(draft.clone())).unwrap();
+    assert!(direct.error.unwrap().contains("Review the merge command"));
     let review = ask(&paths, Action::Preview(draft.clone()));
     let outcome = |name: &str| review.checks.iter().find(|c| c.name == name).unwrap();
     assert_eq!(outcome("Worktrees").outcome, Outcome::Passed);
@@ -446,6 +504,9 @@ fn parallel_writers_combine_recover_and_clean_up() {
     let two = &state.workers[&id(1)];
     let workspace = two.workspace.as_ref().unwrap();
     assert!(two.needs_consent() && !workspace.merged);
+    assert!(two.visible() && !two.occupies_slot());
+    assert_eq!(state.display_status(two), Status::WaitingApproval);
+    assert!(!state.matches(&state.tasks[&task], Status::Running));
     assert_eq!(workspace.unexpected, ["mandoor-simulation/two.md"]);
     assert!(state.matches(&state.tasks[&task], Status::WaitingApproval));
     ask(&paths, Action::AcceptChanges(id(1)));
@@ -468,6 +529,23 @@ fn parallel_writers_combine_recover_and_clean_up() {
     assert!(state.matches(record, Status::Failed));
     assert!(!state.matches(record, Status::Completed));
     assert_eq!(checkout(&repo), after_commit);
+    let worker = &state.workers[&conflicted];
+    assert_eq!(worker.status(), Status::Completed);
+    assert_eq!(state.display_status(worker), Status::Failed);
+    assert!(worker.visible() && !worker.occupies_slot());
+    let acked = ask(&paths, Action::Acknowledge(conflicted))
+        .view
+        .unwrap()
+        .state;
+    assert!(!acked.workers[&conflicted].visible());
+    assert!(acked.matches(&acked.tasks[&task], Status::Failed));
+    assert!(acked.can_retry(&acked.workers[&conflicted]));
+    assert!(
+        runtime::send(&paths, &Action::Acknowledge(conflicted))
+            .unwrap()
+            .error
+            .is_some()
+    );
 
     // Another attempt starts from the combined result, so it fits.
     ask(&paths, Action::Retry(conflicted));
@@ -491,16 +569,61 @@ fn parallel_writers_combine_recover_and_clean_up() {
         dependent.base,
         record.combined.as_ref().unwrap().repository.base
     );
-    let candidate = state.candidate(record).unwrap();
-    ask(
-        &paths,
-        Action::Release {
-            task,
-            candidate,
-            approved: true,
-        },
+    assert!(state.busy(project) && !state.idle());
+    assert_eq!(state.occupied(), 0);
+    assert!(
+        runtime::send(&paths, &Action::Remove(project))
+            .unwrap()
+            .error
+            .is_some()
     );
-    let state = until(&paths, "clean-up", |s| s.idle());
+    assert!(
+        runtime::send(&paths, &Action::ExitIfIdle)
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let candidate = state.candidate(record).unwrap();
+    let approve = Action::Release {
+        task,
+        candidate,
+        approved: true,
+    };
+    let refused = |reason: &str| {
+        let error = runtime::send(&paths, &approve).unwrap().error.unwrap();
+        assert!(error.contains(reason), "{error}");
+        let pending = ask(&paths, Action::Get).view.unwrap().state;
+        assert_eq!(pending.revision, state.revision);
+        assert!(pending.awaiting_release(&pending.tasks[&task]));
+        assert_eq!(checkout(&repo), after_commit);
+    };
+    let unexpected = combined.path.join("late-edit.txt");
+    fs::write(&unexpected, "preserve this").unwrap();
+    refused("uncommitted changes");
+    assert_eq!(fs::read_to_string(&unexpected).unwrap(), "preserve this");
+    fs::remove_file(unexpected).unwrap();
+    // Move the disposable branch without touching the index or user checkout.
+    git(
+        &combined.path,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "outside review",
+        ],
+    );
+    let moved = git(&combined.path, &["rev-parse", "HEAD"]);
+    assert_ne!(&moved, tip);
+    refused("branch moved");
+    assert_eq!(git(&combined.path, &["rev-parse", "HEAD"]), moved);
+    git(&combined.path, &["update-ref", "HEAD", tip, &moved]);
+    ask(&paths, approve);
+    let state = until(&paths, "clean-up and release summary", |s| {
+        s.idle() && s.tasks[&task].history_saved
+    });
+    assert!(!state.busy(project));
     assert!(!combined.path.exists());
     // The result stays. So does the attempt whose commit was never combined.
     assert_eq!(
@@ -524,8 +647,1633 @@ fn parallel_writers_combine_recover_and_clean_up() {
     assert_eq!(checkout(&repo), after_commit);
     drop(process);
     let (engine, _) = Engine::recover(&paths, runtime::now()).unwrap();
-    assert_eq!(
-        &engine.state.tasks[&task].combined.as_ref().unwrap().tip,
-        tip
+    let recovered = &engine.state.tasks[&task];
+    assert_eq!(&recovered.combined.as_ref().unwrap().tip, tip);
+    // Replay rejects a mismatched commit but keeps older digest-only releases readable.
+    let mut replay = State::default();
+    for event in &engine.journal.events {
+        if let Change::Release(id, decision) = &event.change {
+            let mut copy = decision.clone();
+            copy.combined_commit = Some(moved.clone());
+            let mut wrong = event.clone();
+            wrong.change = Change::Release(*id, copy.clone());
+            assert!(replay.apply(&wrong).is_err());
+            assert!(replay.awaiting_release(&replay.tasks[id]));
+            copy.combined_commit = None;
+            wrong.change = Change::Release(*id, copy);
+            let legacy = serde_json::to_string(&wrong).unwrap();
+            assert!(!legacy.contains("combined_commit"));
+            replay
+                .apply(&serde_json::from_str(&legacy).unwrap())
+                .unwrap();
+        } else {
+            replay.apply(event).unwrap();
+        }
+    }
+    let legacy = replay.tasks[&task].decision.as_ref().unwrap();
+    assert!(legacy.approved && legacy.combined_commit.is_none());
+    let decision = recovered.decision.as_ref().unwrap();
+    assert_eq!(legacy.candidate, decision.candidate);
+    assert_eq!(decision.combined_commit.as_ref(), Some(tip));
+    let timeline = mandoor::timeline::build(&engine.journal.events, task);
+    let detail = format!("Candidate {} · Combined commit {tip}", decision.candidate);
+    assert!(
+        timeline
+            .entries
+            .iter()
+            .any(|e| e.detail.as_ref() == Some(&detail))
     );
+    // Saving again must recognise the exact existing file, even after cleanup.
+    let summary = mandoor::history::save(
+        &engine.state,
+        recovered,
+        &timeline,
+        recovered.history.as_ref().unwrap(),
+    )
+    .unwrap();
+    let text = fs::read_to_string(summary).unwrap();
+    let header: serde_json::Value =
+        serde_saphyr::from_str(text.split("---").nth(1).unwrap()).unwrap();
+    assert_eq!(header["release"]["combined_commit"], tip.as_str());
+    assert_eq!(header["release"]["candidate"], decision.candidate);
+}
+
+#[test]
+fn parallel_review_survives_restart_and_rejection_preserves_late_edits() {
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let mut reviewer = job("check", Scenario::Input, &[0]);
+    reviewer.assignment.writes = mandoor::config::Policy::Deny;
+    let preview = ask(
+        &paths,
+        Action::Preview(Draft {
+            project,
+            description: "Two independent checks".into(),
+            work: vec![job("one", Scenario::Edit, &[]), reviewer.clone(), reviewer],
+            release: true,
+            ..Default::default()
+        }),
+    );
+    let task = ask(&paths, Action::LaunchReviewed(preview.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let [author, first, second] = [0, 1, 2].map(|n| task * 100 + n);
+    let state = until(&paths, "both read-only checks", |s| {
+        [first, second]
+            .iter()
+            .all(|id| s.workers[id].status() == Status::WaitingInput)
+    });
+    assert!(state.workers[&author].workspace.as_ref().unwrap().merged);
+    let tip = &state.tasks[&task].combined.as_ref().unwrap().tip;
+    let combined = tree(&paths, task, None);
+    assert_eq!(git(&combined.path, &["rev-parse", "HEAD"]), *tip);
+    let answer = |id| {
+        let w = &state.workers[&id];
+        assert_eq!(w.config.writes, mandoor::config::Policy::Deny);
+        assert_eq!(&w.review.as_ref().unwrap().commit, tip);
+        assert!(w.workspace.is_none());
+        assert_eq!(state.handoffs(w)[0].id, author);
+        Action::Reply(Reply {
+            worker: id,
+            session: w.session,
+            request: w.progress.request.as_ref().unwrap().id,
+            answer: Answer::Text("check only the combined revision".into()),
+        })
+    };
+    ask(&paths, answer(second));
+    let one_left = until(&paths, "second check", |s| s.workers[&second].done());
+    assert_eq!(one_left.workers[&first].status(), Status::WaitingInput);
+    assert!(!one_left.awaiting_release(&one_left.tasks[&task]));
+    drop(process);
+    let _restarted = start(&paths);
+    let restored = ask(&paths, Action::Get).view.unwrap().state;
+    assert!(restored.workers[&author].review.is_none());
+    for id in [first, second] {
+        assert_eq!(&restored.workers[&id].review.as_ref().unwrap().commit, tip);
+    }
+    assert!(
+        runtime::send(&paths, &answer(second))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    ask(&paths, answer(first));
+    let ready = until(&paths, "pending release", |s| {
+        s.awaiting_release(&s.tasks[&task])
+    });
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    for id in [first, second] {
+        let commits: Vec<_> = timeline
+            .entries
+            .iter()
+            .filter(|e| e.worker == Some(id))
+            .filter_map(|e| e.detail.as_deref())
+            .filter(|t| t.contains(tip))
+            .collect();
+        assert_eq!(
+            commits,
+            [
+                format!("Assigned combined commit {tip}"),
+                format!("Verified combined commit {tip}")
+            ]
+        );
+    }
+    let decision = |approved| Action::Release {
+        task,
+        candidate: ready.candidate(&ready.tasks[&task]).unwrap(),
+        approved,
+    };
+    // Replaying an older decision must not invent evidence. For a pending
+    // legacy release we can still reject, but cannot approve an unknown input.
+    let mut legacy = Engine::default();
+    let mut bad_tip_checked = false;
+    for mut event in Engine::load(&paths).unwrap().journal.events {
+        if matches!(event.change, Change::ReviewSubmitted(..)) {
+            continue;
+        }
+        if let Change::Progress(_, p) = &mut event.change
+            && let Some(r) = &mut p.reason
+            && r.review_commit.take().is_some()
+            && !bad_tip_checked
+        {
+            let mut wrong = event.clone();
+            if let Change::Progress(_, progress) = &mut wrong.change {
+                progress.reason.as_mut().unwrap().review_commit = Some("a".repeat(40));
+            }
+            assert!(legacy.state.apply(&wrong).is_err());
+            bad_tip_checked = true;
+        }
+        // Preserve the original request IDs when constructing the older log.
+        event.id = legacy.state.revision + 1;
+        legacy.state.apply(&event).unwrap();
+    }
+    assert!(bad_tip_checked);
+    let old = &legacy.state.tasks[&task];
+    let digest = legacy.state.candidate(old).unwrap();
+    assert_eq!(legacy.state.missing_reviews(old), [first, second]);
+    assert!(
+        legacy
+            .decide_release(&paths, task, digest.clone(), true, runtime::now())
+            .unwrap_err()
+            .to_string()
+            .contains("No recorded combined revision")
+    );
+    legacy
+        .decide_release(&paths, task, digest, false, runtime::now())
+        .unwrap();
+
+    let path = combined.path.join("mandoor-simulation/one.md");
+    fs::write(&path, "external edit").unwrap();
+    git(&combined.path, &["add", "--", "mandoor-simulation/one.md"]);
+    assert!(
+        runtime::send(&paths, &decision(true))
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("uncommitted changes")
+    );
+    ask(&paths, decision(false));
+    let rejected = until(&paths, "kept worktree", |s| {
+        s.tasks[&task].history_saved
+            && matches!(
+                s.tasks[&task].combined.as_ref().unwrap().place,
+                Place::Kept(_)
+            )
+    });
+    let record = rejected.tasks[&task].decision.as_ref().unwrap();
+    assert!(!record.approved);
+    assert_eq!(record.combined_commit.as_ref(), Some(tip));
+    assert!(
+        runtime::send(&paths, &decision(true))
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("not waiting")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external edit");
+    assert_eq!(
+        git(&combined.path, &["show", ":mandoor-simulation/one.md"]),
+        "external edit"
+    );
+    let saved = &rejected.tasks[&task];
+    let summary = mandoor::history::save(
+        &rejected,
+        saved,
+        &ask(&paths, Action::Timeline(task)).timeline.unwrap(),
+        saved.history.as_ref().unwrap(),
+    )
+    .unwrap();
+    let text = fs::read_to_string(summary).unwrap();
+    let header: serde_json::Value =
+        serde_saphyr::from_str(text.split("---").nth(1).unwrap()).unwrap();
+    for (i, member) in header["workers"].as_array().unwrap().iter().enumerate() {
+        if i == 0 {
+            assert!(member.get("review_commit").is_none());
+        } else {
+            assert_eq!(member["review_commit"], tip.as_str());
+            assert_eq!(member["review_verified"], true);
+        }
+    }
+    assert!(!text.contains("check only the combined revision"));
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn a_checked_merge_survives_runtime_loss_and_late_consent() {
+    // A marker outside the combined checkout counts real executions. The first
+    // worker needs consent, so the second starts its merge before the first.
+    let tools = tempfile::tempdir().unwrap();
+    let check = format!(r#"{} wait "check & report" 0"#, check_program(tools.path()));
+    let (_dir, repo, paths, mut process, project) = lab(&check);
+    let before = checkout(&repo);
+    let mut first = job("one", Scenario::Edit, &[]);
+    first.scope = vec!["other".into()];
+    let draft = Draft {
+        project,
+        description: "Restart during a merge check".into(),
+        work: vec![first, job("two", Scenario::Edit, &[])],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let first = task * 100;
+    let combined = tree(&paths, task, None);
+    let calls = combined.path.parent().unwrap().join("calls");
+    let count = || {
+        fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let waiting = until(&paths, "first check", |s| {
+        s.workers[&first].needs_consent() && count() == 1
+    });
+    assert!(waiting.busy(project) && !waiting.idle());
+    assert_eq!(waiting.usage(project), (0, 0));
+    assert!(!waiting.matches(&waiting.tasks[&task], Status::Running));
+    assert!(waiting.matches(&waiting.tasks[&task], Status::WaitingApproval));
+    let mut moved = waiting.projects[&project].clone();
+    moved.root = _dir.path().join("elsewhere");
+    fs::create_dir(&moved.root).unwrap();
+    assert!(
+        runtime::send(&paths, &Action::Save(moved))
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("active tasks")
+    );
+    ask(&paths, Action::AcceptChanges(first));
+    for _ in 0..2 {
+        drop(process);
+        process = start(&paths);
+        thread::sleep(Duration::from_millis(350));
+        let state = ask(&paths, Action::Get).view.unwrap().state;
+        assert_eq!(
+            state.tasks[&task].combined.as_ref().unwrap().merging,
+            Some(first + 1)
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(state.display_status(&state.workers[&first]), Status::Queued);
+        assert_eq!(
+            state.waiting_for_merge(&state.workers[&first]),
+            Some(first + 1)
+        );
+        assert_eq!(
+            state.display_status(&state.workers[&(first + 1)]),
+            Status::Running
+        );
+        let mut replay = Engine::load(&paths).unwrap();
+        let tip = state.tasks[&task].combined.as_ref().unwrap().tip.clone();
+        assert!(
+            replay
+                .record(runtime::now(), Change::Combined(first, tip))
+                .is_err()
+        );
+        assert_eq!(replay.state.revision, state.revision);
+        assert!(state.matches(&state.tasks[&task], Status::Running));
+        assert!(!state.matches(&state.tasks[&task], Status::WaitingApproval));
+        assert_eq!(state.usage(project), (0, 0));
+    }
+    fs::write(calls.with_file_name("resume"), b"").unwrap();
+    let state = until(&paths, "two checked merges", |s| s.idle());
+    let record = &state.tasks[&task];
+    assert!(state.matches(record, Status::Completed));
+    assert_eq!(count(), 2);
+    assert_eq!(record.combined.as_ref().unwrap().merging, None);
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    use mandoor::timeline::Phase;
+    let bar = timeline.bars.iter().find(|b| b.worker == first).unwrap();
+    let tail: Vec<_> = bar.spans.iter().rev().take(2).map(|s| s.phase).collect();
+    assert_eq!(tail, [Phase::Waiting, Phase::NeedsYou]);
+    assert_eq!(bar.spans.last().unwrap().to, timeline.last_activity());
+    assert!(timeline.last_activity().unwrap() > state.workers[&first].progress.since);
+    assert!(
+        timeline
+            .bars
+            .iter()
+            .all(|b| b.spans.iter().all(|s| s.to.is_some()))
+    );
+    let finished = mandoor::timeline::summary(&state, record, &timeline, u64::MAX);
+    assert!(finished.starts_with("Finished in "), "{}", finished);
+    assert!(!finished.contains("Waiting"));
+    let selections: Vec<_> = timeline
+        .entries
+        .iter()
+        .filter(|e| e.text.contains("selected") && e.text.contains("for integration"))
+        .collect();
+    assert_eq!(
+        selections
+            .iter()
+            .filter_map(|e| e.worker)
+            .collect::<Vec<_>>(),
+        [first + 1, first]
+    );
+    let wait = timeline
+        .entries
+        .iter()
+        .find(|e| e.text.contains("queued for integration"))
+        .unwrap();
+    assert_eq!(wait.worker, Some(first));
+    assert!(wait.text.contains(&format!("#{}", first + 1)));
+    assert!(selections[0].event < wait.event && wait.event < selections[1].event);
+    assert!(
+        wait.reason
+            .as_ref()
+            .is_some_and(|why| why.source == Author::Rule)
+    );
+    assert!(selections.iter().all(|e| e.target.is_none()));
+    let revisions: Vec<_> = timeline
+        .entries
+        .iter()
+        .filter_map(|e| match &e.target {
+            Some(mandoor::timeline::Target::Revision(commit)) => Some((e.worker.unwrap(), commit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0].0, first + 1);
+    assert_eq!(revisions[1].0, first);
+    assert_ne!(revisions[0].1, revisions[1].1);
+    assert_eq!(revisions[1].1, &record.combined.as_ref().unwrap().tip);
+    assert!(!combined.path.exists());
+    assert_eq!(checkout(&repo), before);
+    // A stale request cannot invoke an old check or recreate a removed tree.
+    assert!(mandoor::workspace::check_merge(&paths, task, first).is_err());
+    assert_eq!(count(), 2);
+    drop(process);
+}
+
+#[test]
+fn a_failed_check_rolls_back_once_even_if_runtime_was_offline() {
+    let tools = tempfile::tempdir().unwrap();
+    let check = format!(r#"{} wait "check & report" 7"#, check_program(tools.path()));
+    let (_dir, repo, paths, process, project) = lab(&check);
+    let before = checkout(&repo);
+    let review = ask(
+        &paths,
+        Action::Preview(Draft {
+            project,
+            description: "Reject a merge".into(),
+            work: vec![job("one", Scenario::Edit, &[])],
+            ..Default::default()
+        }),
+    );
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let combined = tree(&paths, task, None);
+    let calls = combined.path.parent().unwrap().join("calls");
+    until(&paths, "check running", |_| calls.exists());
+    drop(process);
+    fs::write(calls.with_file_name("resume"), b"").unwrap();
+    // Wait for the supervisor to finish, leaving the journal unacknowledged.
+    mandoor::workspace::check_merge(&paths, task, task * 100).unwrap();
+    let _process = start(&paths);
+    let state = until(&paths, "recovered rejection", |s| {
+        s.workers[&(task * 100)]
+            .workspace
+            .as_ref()
+            .unwrap()
+            .blocked
+            .is_some()
+    });
+    let error = state.workers[&(task * 100)]
+        .workspace
+        .as_ref()
+        .unwrap()
+        .blocked
+        .as_ref()
+        .unwrap();
+    assert!(error.contains("exit code 7"), "{error}");
+    assert_eq!(git(&combined.path, &["rev-parse", "HEAD"]), before[1]);
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn an_uncertain_check_does_not_replay_a_command() {
+    let (_dir, repo, paths, _process, project) = lab("echo replayed > ../calls");
+    let before = checkout(&repo);
+    let review = ask(
+        &paths,
+        Action::Preview(Draft {
+            project,
+            description: "Interrupted supervisor".into(),
+            work: vec![job("one", Scenario::Edit, &[])],
+            ..Default::default()
+        }),
+    );
+    // Model the private record left if the supervisor itself was killed.
+    // A non-matching worker must not be allowed to bypass it either.
+    let task = review.view.unwrap().state.revision + 1;
+    let folder = paths.0.join("runtime/checks");
+    fs::create_dir_all(&folder).unwrap();
+    let receipt = folder.join(format!("{task}.json"));
+    let interrupted =
+        serde_json::json!({"worker": task*100+1, "fingerprint": vec![0;32], "outcome": null});
+    mandoor::paths::write_json(&receipt, &interrupted).unwrap();
+    let saved = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    assert_eq!(task, saved);
+    let state = until(&paths, "check refused", |s| {
+        s.workers[&(task * 100)]
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.blocked.is_some())
+    });
+    let workspace = state.workers[&(task * 100)].workspace.as_ref().unwrap();
+    assert!(
+        workspace
+            .blocked
+            .as_deref()
+            .unwrap()
+            .contains("No automatic replay")
+    );
+    assert!(!workspace.merged);
+    assert_eq!(
+        mandoor::paths::read_json::<serde_json::Value>(&receipt).unwrap(),
+        interrupted
+    );
+    let combined = tree(&paths, task, None);
+    assert!(!combined.path.exists() && !combined.path.parent().unwrap().join("calls").exists());
+    assert_eq!(checkout(&repo), before);
+}
+
+/// Exercise the same scheduler with Git writers, noisy workers and blocked
+/// requests. One project must finish while the other remains at its limit.
+#[test]
+fn mixed_queues_and_parallel_writers_stay_isolated_across_projects() {
+    use Scenario::*;
+    let (dir, a, paths, process, web) = lab("git log -1");
+    let other = dir.path().join("second project");
+    fs::create_dir(&other).unwrap();
+    let b = repository(&other);
+    let api = ask(
+        &paths,
+        Action::Save(Project {
+            name: "Second".into(),
+            root: b.clone(),
+            agent: Some(MOCK.into()),
+            max_workers: Some(5),
+            ..Default::default()
+        }),
+    )
+    .saved
+    .unwrap();
+    let originals = [checkout(&a), checkout(&b)];
+    let launch = |project| {
+        let mut work = vec![
+            job("check", Approval, &[]),
+            job("check", Input, &[]),
+            job("check", Multiple, &[]),
+            job("one", Edit, &[]),
+            job("two", Edit, &[]),
+            job("check", Single, &[]),
+            job("check", Confirmation, &[]),
+            job("check", Approval, &[]),
+            job("check", Clarification, &[]),
+            job("check", Input, &[]),
+            job("check", Flood, &[3, 4]),
+            job("check", Edit, &[0, 3, 4]),
+        ];
+        for i in [3, 4, 11] {
+            work[i].scope = vec![format!("mandoor-simulation/{}.md", work[i].assignment.role)];
+        }
+        let review = ask(
+            &paths,
+            Action::Preview(Draft {
+                project,
+                work,
+                description: "Exercise independent queues".into(),
+                ..Default::default()
+            }),
+        );
+        let review = review
+            .review_id
+            .unwrap_or_else(|| panic!("{:?}", review.checks));
+        ask(&paths, Action::LaunchReviewed(review)).saved.unwrap()
+    };
+    let x = launch(web);
+    let y = launch(api);
+    let pending = |s: &State, task: Id| {
+        s.tasks[&task]
+            .workers
+            .iter()
+            .filter_map(|id| {
+                let w = &s.workers[id];
+                let r = w.progress.request.as_ref()?;
+                let answer = match r.kind {
+                    Kind::Confirmation | Kind::Approval => Answer::Decision(true),
+                    Kind::Text | Kind::Clarification => {
+                        Answer::Text("private fixture reply".into())
+                    }
+                    Kind::Single | Kind::Multiple => Answer::Choice(vec!["Tests".into()]),
+                    _ => panic!("Unexpected question"),
+                };
+                Some(Reply {
+                    worker: w.id,
+                    request: r.id,
+                    session: w.session,
+                    answer,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let capacity = |s: &State| {
+        assert!(s.usage(web).0 <= 4 && s.usage(api).0 <= 5);
+        assert!(s.occupied() <= 9);
+    };
+    let before = until(
+        &paths,
+        "nine blocked sessions and four independent merges",
+        |s| {
+            capacity(s);
+            [x, y]
+                .iter()
+                .all(|id| (3..=4).all(|i| s.workers[&(id * 100 + i)].done()))
+                && pending(s, x).len() == 4
+                && pending(s, y).len() == 5
+        },
+    );
+    assert_eq!(before.occupied(), 9);
+    for id in [x, y] {
+        assert!(before.matches(&before.tasks[&id], Status::WaitingInput));
+        assert!(before.matches(&before.tasks[&id], Status::WaitingApproval));
+        assert!(before.workers[&(id * 100 + 11)].workspace.is_none());
+    }
+    drop(process);
+    let _restarted = start(&paths);
+    let keys = |s: &State, task| pending(s, task).iter().map(Reply::key).collect::<Vec<_>>();
+    let restored = ask(&paths, Action::Get).view.unwrap().state;
+    for id in [x, y] {
+        assert_eq!(keys(&before, id), keys(&restored, id));
+    }
+    let mut wrong = pending(&restored, x).remove(0);
+    wrong.request = pending(&restored, y)[0].request;
+    assert!(
+        runtime::send(&paths, &Action::Reply(wrong))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    for task in [y, x] {
+        let mut delivered = 0;
+        while delivered < 8 {
+            let state = until(&paths, "next input batch", |s| {
+                capacity(s);
+                !pending(s, task).is_empty()
+            });
+            for reply in pending(&state, task).into_iter().rev() {
+                let action = Action::Reply(reply);
+                let after = ask(&paths, action.clone()).view.unwrap().state;
+                capacity(&after);
+                assert!(runtime::send(&paths, &action).unwrap().error.is_some());
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 8);
+        let done = until(&paths, "dependent writer and flood", |s| {
+            capacity(s);
+            s.matches(&s.tasks[&task], Status::Completed)
+        });
+        if task == y {
+            assert_eq!(keys(&before, x), keys(&done, x));
+            assert_eq!(done.usage(web).0, 4);
+        }
+        let t = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+        assert_eq!(t.receipts.len(), 8);
+        assert_eq!(
+            t.receipts
+                .values()
+                .filter(|r| r.outcome == mandoor::timeline::Outcome::ApprovalConfirmed)
+                .count(),
+            2
+        );
+    }
+    let state = until(&paths, "all worktrees cleaned", State::idle);
+    assert_eq!(state.occupied(), 0);
+    assert!(
+        !fs::read_to_string(paths.state())
+            .unwrap()
+            .contains("private fixture reply")
+    );
+    for ((repo, task), original) in [(&a, x), (&b, y)].into_iter().zip(originals) {
+        assert_eq!(checkout(repo), original);
+        assert_eq!(branches(repo), format!("mandoor/{task}/combined\nwork"));
+        for (index, name) in [(3, "one"), (4, "two"), (11, "check")] {
+            let path = format!("mandoor/{task}/combined:mandoor-simulation/{name}.md");
+            assert_eq!(
+                git(repo, &["show", &path]),
+                format!("- Task {task}, worker {}", task * 100 + index)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dirty_restart_invalidates_submitted_and_waiting_checks_until_fresh_attempts() {
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let mut check = job("check", Scenario::Input, &[0]);
+    check.assignment.writes = mandoor::config::Policy::Deny;
+    let mut downstream = job("check", Scenario::Flood, &[1, 2]);
+    downstream.assignment.writes = mandoor::config::Policy::Deny;
+    let review = ask(
+        &paths,
+        Action::Preview(Draft {
+            project,
+            description: "Check the exact commit".into(),
+            work: vec![
+                job("one", Scenario::Edit, &[]),
+                check.clone(),
+                check,
+                downstream,
+            ],
+            release: true,
+            ..Default::default()
+        }),
+    );
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let [author, a, b, last, replacement_a, replacement_b] =
+        [0, 1, 2, 3, 4, 5].map(|i| task * 100 + i);
+    let pending = |id: Id, s: &State| {
+        let w = &s.workers[&id];
+        Reply {
+            worker: id,
+            session: w.session,
+            request: w.progress.request.as_ref().unwrap().id,
+            answer: Answer::Text("private response".into()),
+        }
+    };
+    let waiting = until(&paths, "two pending checks", |s| {
+        [a, b]
+            .iter()
+            .all(|id| s.workers[id].status() == Status::WaitingInput)
+    });
+    let combined = tree(&paths, task, None);
+    let tip = &waiting.tasks[&task].combined.as_ref().unwrap().tip;
+    drop(process);
+    // Reproduce exactly the gap between a durable submission and verification,
+    // without racing the runtime's background Git thread.
+    let mut engine = Engine::load(&paths).unwrap();
+    let at = runtime::now();
+    engine.reply(&paths, pending(a, &waiting), at).unwrap();
+    engine.commit(&paths, |e| e.tick(at + 2000)).unwrap();
+    assert!(
+        engine.state.workers[&a]
+            .review
+            .as_ref()
+            .unwrap()
+            .submitted
+            .is_some()
+    );
+    assert!(!engine.state.workers[&a].done());
+    assert!(
+        engine
+            .transition(a, at + 2001, Status::Completed, "unverified", None)
+            .is_err()
+    );
+    drop(engine);
+    let late = combined.path.join("outside.txt");
+    fs::write(&late, "do not remove").unwrap();
+    let _again = start(&paths);
+    let failed = until(&paths, "stale checks stopped", |s| {
+        [a, b]
+            .iter()
+            .all(|id| s.workers[id].status() == Status::Failed)
+    });
+    assert_eq!(failed.occupied(), 0);
+    assert!(failed.workers[&author].done());
+    assert!(failed.held(&failed.workers[&last]));
+    let receipts = ask(&paths, Action::Timeline(task))
+        .timeline
+        .unwrap()
+        .receipts;
+    assert_eq!(
+        receipts[&pending(b, &waiting).request].outcome,
+        mandoor::timeline::Outcome::ReviewInvalidated
+    );
+    assert_eq!(
+        receipts[&pending(a, &waiting).request].outcome,
+        mandoor::timeline::Outcome::Reply(ReplyResult::Answered)
+    );
+    assert!(!failed.awaiting_release(&failed.tasks[&task]));
+    assert!(
+        runtime::send(&paths, &Action::Reply(pending(b, &waiting)))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    for id in [a, b] {
+        let w = &failed.workers[&id];
+        assert!(failed.can_retry(w));
+        assert!(
+            w.progress
+                .message
+                .contains(&format!("Check #{id} needs to run again"))
+        );
+        assert!(w.progress.request.is_none());
+        assert_eq!(&w.review.as_ref().unwrap().commit, tip);
+    }
+    let stale = Action::Release {
+        task,
+        candidate: failed.candidate(&failed.tasks[&task]).unwrap(),
+        approved: true,
+    };
+    assert_eq!(fs::read_to_string(&late).unwrap(), "do not remove");
+    fs::remove_file(late).unwrap();
+    assert!(runtime::send(&paths, &stale).unwrap().error.is_some());
+    for id in [a, b] {
+        ask(&paths, Action::Retry(id));
+    }
+    let fresh = until(&paths, "fresh checks", |s| {
+        [replacement_a, replacement_b]
+            .iter()
+            .all(|id| s.workers[id].status() == Status::WaitingInput)
+    });
+    for id in [replacement_a, replacement_b] {
+        assert_eq!(&fresh.workers[&id].review.as_ref().unwrap().commit, tip);
+        ask(&paths, Action::Reply(pending(id, &fresh)));
+    }
+    let ready = until(&paths, "verified release", |s| {
+        s.awaiting_release(&s.tasks[&task])
+    });
+    assert_eq!(&ready.workers[&last].review.as_ref().unwrap().commit, tip);
+    assert_eq!(ready.workers[&last].after, [replacement_a, replacement_b]);
+    assert!(runtime::send(&paths, &stale).unwrap().error.is_some());
+    ask(
+        &paths,
+        Action::Release {
+            task,
+            candidate: ready.candidate(&ready.tasks[&task]).unwrap(),
+            approved: true,
+        },
+    );
+    let finished = until(&paths, "review cleanup", |s| s.idle());
+    assert!(finished.tasks[&task].decision.as_ref().unwrap().approved);
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn another_agent_continues_from_the_last_verified_step() {
+    let (_dir, repo, paths, mut process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let mut first = job("one", Scenario::Steps, &[]);
+    first.assignment.agent = Some("alpha".into());
+    first.scope = vec!["mandoor-simulation".into()];
+    let draft = Draft {
+        project,
+        description: "Change files in steps".into(),
+        work: vec![
+            first,
+            job("two", Scenario::Edit, &[0]),
+            job("check", Scenario::Edit, &[]),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let launched = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()));
+    let task = launched.saved.unwrap();
+    let id = |n: Id| task * 100 + n;
+    let refuse = |action| {
+        runtime::send(&paths, &action)
+            .unwrap()
+            .error
+            .expect("must be refused")
+    };
+    let offer = |agent: &str| Action::OfferHandoff {
+        worker: id(0),
+        agent: agent.into(),
+    };
+    // Alpha commits one step and stops in the second. Other work goes on.
+    let state = until(&paths, "the source stops", |s| {
+        s.workers[&id(0)].status() == Status::Failed
+            && s.workers[&id(2)]
+                .workspace
+                .as_ref()
+                .is_some_and(|w| w.merged)
+    });
+    assert_eq!(state.workers[&id(1)].status(), Status::Queued);
+    assert!(!state.can_hand_off(&state.workers[&id(2)]));
+    assert!(refuse(offer("alpha")).contains("already had"));
+    assert!(refuse(offer("nobody")).contains("Missing agent"));
+    let given = ask(&paths, offer("beta")).handoff.unwrap();
+    let point = &given.checkpoint;
+    let source = tree(&paths, task, Some(id(0)));
+    assert_eq!(point.agent, "alpha");
+    assert_eq!(point.commit, git(&repo, &["rev-parse", &source.branch]));
+    assert_eq!(point.steps, [worktree::STEPS[0]]);
+    assert_eq!(point.files, ["mandoor-simulation/one-step-1.md"]);
+    assert_eq!(point.left, ["mandoor-simulation/one-step-2.md"]);
+    assert_eq!(point.next, worktree::STEPS[1]);
+    assert!(point.claim.contains("quota"));
+    assert!(point.brief().contains("not verified"));
+    assert_eq!(given.config.agent, "beta");
+    // The specialization and everything it builds on moves along.
+    assert_eq!(given.config.parents, ["two"]);
+    assert_eq!(given.config.context.matches("# one").count(), 1);
+    // A file that changed after the review needs another look.
+    fs::write(source.path.join("late.txt"), "late").unwrap();
+    assert!(refuse(Action::HandOff(given.clone())).contains("changed"));
+    // So does a project that now denies writes.
+    let saved = state.projects[&project].clone();
+    let locked = Project {
+        writes: mandoor::config::Policy::Deny,
+        ..saved.clone()
+    };
+    ask(&paths, Action::Save(locked));
+    refuse(offer("beta"));
+    ask(&paths, Action::Save(saved));
+    let given = ask(&paths, offer("beta")).handoff.unwrap();
+    assert_eq!(given.checkpoint.left.len(), 2);
+
+    // The offer outlives a restart, and it can be accepted only once.
+    drop(process);
+    process = start(&paths);
+    ask(&paths, Action::HandOff(given.clone()));
+    refuse(Action::HandOff(given.clone()));
+    drop(process);
+    let _process = start(&paths);
+    let state = until(&paths, "the work is combined", |s| {
+        s.matches(&s.tasks[&task], Status::Completed)
+            && s.workers[&id(1)]
+                .workspace
+                .as_ref()
+                .is_some_and(|w| w.place == Place::Removed)
+    });
+    assert_eq!(state.tasks[&task].workers.len(), 4);
+    let next = &state.workers[&id(3)];
+    assert_eq!(state.workers[&id(0)].replaced_by, Some(id(3)));
+    assert_eq!(next.config.agent, "beta");
+    assert_ne!(next.session, state.workers[&id(0)].session);
+    assert_eq!(next.checkpoint.as_ref(), Some(&given.checkpoint));
+    assert_eq!(next.scope, ["mandoor-simulation"]);
+    assert_eq!(state.workers[&id(1)].after, [id(3)]);
+    // The first step was not repeated. All three count as its change.
+    let done = next.workspace.as_ref().unwrap();
+    assert_eq!(done.files.len(), 3);
+    let range = format!("{}..{}", done.base, done.head.as_ref().unwrap());
+    let log = git(&repo, &["log", "--reverse", "--format=%H %s", &range]);
+    let log: Vec<_> = log.lines().collect();
+    assert_eq!(log.len(), 3);
+    assert!(log[0].starts_with(&given.checkpoint.commit));
+    assert!(log[2].ends_with(worktree::STEPS[2]));
+    // Edits that were left out are still there, also when asked to clean up.
+    ask(&paths, Action::RemoveWorktree(id(0)));
+    until(&paths, "the old worktree is kept", |s| {
+        let place = &s.workers[&id(0)].workspace.as_ref().unwrap().place;
+        matches!(place, Place::Kept(_))
+    });
+    assert!(source.path.join("late.txt").exists());
+    let entries = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&entries).unwrap();
+    assert!(text.contains("You moved the work from alpha to beta after 1 finished step(s)"));
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn a_kill_ends_a_running_check_and_undoes_its_merge_across_a_restart() {
+    let tools = tempfile::tempdir().unwrap();
+    let check = format!("{} hang", check_program(tools.path()));
+    let (_dir, repo, paths, process, project) = lab(&check);
+    let before = checkout(&repo);
+    let launch = |work: Vec<Work>| {
+        let draft = Draft {
+            project,
+            description: "Work to kill".into(),
+            work,
+            ..Default::default()
+        };
+        let review = ask(&paths, Action::Preview(draft));
+        ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+            .saved
+            .unwrap()
+    };
+    let other = launch(vec![job("check", Scenario::Pause, &[])]);
+    let mut outside = job("two", Scenario::Edit, &[]);
+    outside.scope = vec!["elsewhere".into()];
+    let task = launch(vec![
+        job("one", Scenario::Edit, &[]),
+        outside,
+        job("check", Scenario::Approval, &[]),
+        job("two", Scenario::Edit, &[0]),
+    ]);
+    let id = |n: Id| task * 100 + n;
+    let combined = tree(&paths, task, None);
+    let beside = |name: &str| combined.path.parent().unwrap().join(name);
+    let running = until(&paths, "a running check and an open approval", |s| {
+        beside("started").exists()
+            && s.workers[&id(1)].needs_consent()
+            && s.workers[&id(2)].progress.request.is_some()
+    });
+    let base = running.tasks[&task].combined.as_ref().unwrap().tip.clone();
+    assert_ne!(git(&repo, &["rev-parse", &combined.branch]), base);
+    let approval = Action::Reply(Reply {
+        worker: id(2),
+        session: id(2),
+        request: running.workers[&id(2)]
+            .progress
+            .request
+            .as_ref()
+            .unwrap()
+            .id,
+        answer: Answer::Decision(true),
+    });
+    let refuse = |action| {
+        let error = runtime::send(&paths, &action).unwrap().error;
+        error.expect("must be refused")
+    };
+
+    // A file that the check changed is not Mandoor's to discard.
+    fs::write(combined.path.join("kept.txt"), "changed by the check").unwrap();
+    // The runtime dies right after the kill is saved. The next one finishes it.
+    let killed = ask(&paths, Action::Kill { task, worker: None });
+    drop(process);
+    let state = killed.view.unwrap().state;
+    assert_eq!(state.workers[&id(0)].kill_label(), Some("Stopping"));
+    assert_eq!(state.workers[&id(3)].kill_label(), Some("Killed"));
+    let _process = start(&paths);
+    refuse(approval);
+    let state = until(&paths, "an unconfirmed kill", |s| {
+        s.workers[&id(0)].kill_label() == Some("Kill not confirmed")
+    });
+    let record = &state.tasks[&task];
+    assert_eq!(record.combined.as_ref().unwrap().merging, Some(id(0)));
+    assert!(!state.matches(record, Status::Cancelled));
+    assert!(state.workers[&id(0)].occupies_slot());
+    fs::write(combined.path.join("kept.txt"), "committed\n").unwrap();
+    ask(
+        &paths,
+        Action::Kill {
+            task,
+            worker: Some(id(0)),
+        },
+    );
+    let state = until(&paths, "every stop is confirmed", |s| {
+        (0..4).all(|n| s.workers[&id(n)].kill_label() == Some("Killed"))
+    });
+    // The command and its child are gone, and nothing of the merge remains.
+    let lock = fs::File::open(beside("descendant.lock")).unwrap();
+    lock.try_lock().expect("The check still runs");
+    drop(lock);
+    assert_eq!(git(&combined.path, &["rev-parse", "HEAD"]), base);
+    assert!(git(&combined.path, &["status", "--porcelain"]).is_empty());
+    let record = &state.tasks[&task];
+    assert_eq!(record.combined.as_ref().unwrap().tip, base);
+    assert_eq!(record.combined.as_ref().unwrap().merging, None);
+    assert!(state.matches(record, Status::Cancelled) && !state.awaiting_release(record));
+    assert!(state.unconfirmed.is_empty());
+    // Files stay for inspection, and no path brings the result back.
+    assert!(tree(&paths, task, Some(id(0))).path.is_dir());
+    for action in [
+        Action::Retry(id(0)),
+        Action::AcceptChanges(id(1)),
+        Action::Resume(id(2)),
+        Action::OfferHandoff {
+            worker: id(0),
+            agent: "beta".into(),
+        },
+        Action::Kill { task, worker: None },
+    ] {
+        refuse(action);
+    }
+    // The other task never noticed.
+    assert_eq!(state.workers[&(other * 100)].status(), Status::Running);
+    fs::remove_file(beside("started")).unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert!(!beside("started").exists(), "A new check started");
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&timeline).unwrap();
+    assert!(text.contains("You killed one #") && text.contains("has stopped"));
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn killed_work_restarts_from_the_combined_revision_with_a_correction() {
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let mut waiting = job("two", Scenario::Approval, &[0]);
+    waiting.assignment.instructions = "Original brief".into();
+    let draft = Draft {
+        project,
+        description: "Work to correct".into(),
+        work: vec![
+            job("one", Scenario::Edit, &[]),
+            waiting,
+            job("check", Scenario::Edit, &[1]),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    let refuse = |action| {
+        let error = runtime::send(&paths, &action).unwrap().error;
+        error.expect("must be refused")
+    };
+    let offer = |correction: &str| Action::OfferRestart {
+        task,
+        worker: None,
+        correction: correction.into(),
+    };
+    until(&paths, "an open approval", |s| {
+        s.workers[&id(1)].progress.request.is_some()
+    });
+    assert!(refuse(offer("Too early")).contains("confirmed stop"));
+    let reason = Action::KillReason {
+        task,
+        text: "Made things up".into(),
+    };
+    assert!(refuse(reason.clone()).contains("Nothing in this task was killed"));
+    ask(&paths, Action::Kill { task, worker: None });
+    let state = until(&paths, "a confirmed kill", |s| {
+        [1, 2].iter().all(|n| s.can_restart(&s.workers[&id(*n)]))
+    });
+    let tip = state.tasks[&task].combined.as_ref().unwrap().tip.clone();
+    assert_eq!(state.workers[&id(0)].status(), Status::Completed);
+    ask(&paths, reason);
+    assert!(refuse(offer("  ")).contains("differently"));
+    let shown = ask(&paths, offer("Use the public API only"))
+        .restart
+        .unwrap();
+    assert_eq!(shown.items.len(), 2, "Finished work is not repeated");
+    let context = &shown.items[0].config.context;
+    assert!(context.contains("Original brief"));
+    assert!(context.contains("Correction: Use the public API only"));
+    assert!(!context.contains("simulated file change"));
+    // Settings that changed after the review need another look.
+    let saved = state.projects[&project].clone();
+    let edited = Project {
+        context: "New context".into(),
+        ..saved.clone()
+    };
+    ask(&paths, Action::Save(edited));
+    assert!(refuse(Action::Restart(shown.clone())).contains("changed"));
+    ask(&paths, Action::Save(saved));
+    drop(process);
+    let _process = start(&paths);
+    ask(&paths, Action::Restart(shown.clone()));
+    refuse(Action::Restart(shown));
+    // The old approval is gone. The new attempt asks for its own.
+    let state = until(&paths, "a new approval", |s| {
+        s.workers
+            .get(&id(3))
+            .is_some_and(|w| w.progress.request.is_some())
+    });
+    let next = &state.workers[&id(3)];
+    assert!(next.killed.is_none() && next.session != id(1));
+    assert_eq!(state.workers[&id(1)].kill_label(), Some("Killed"));
+    assert_eq!(state.workers[&id(4)].after, [id(3)]);
+    ask(
+        &paths,
+        Action::Reply(Reply {
+            worker: next.id,
+            session: next.session,
+            request: next.progress.request.as_ref().unwrap().id,
+            answer: Answer::Decision(true),
+        }),
+    );
+    let state = until(&paths, "the corrected result", |s| {
+        s.matches(&s.tasks[&task], Status::Completed)
+    });
+    let last = state.workers[&id(4)].workspace.as_ref().unwrap();
+    assert_eq!(last.base, tip);
+    assert!(last.merged);
+    let branch = tree(&paths, task, None).branch;
+    let files = git(&repo, &["ls-tree", "-r", "--name-only", &branch]);
+    assert!(files.contains("mandoor-simulation/one.md"));
+    assert!(files.contains("mandoor-simulation/check.md"));
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&timeline).unwrap();
+    assert!(text.contains("Made things up") && text.contains("Use the public API only"));
+}
+
+#[test]
+fn killed_changes_are_shown_and_deleted_only_as_confirmed() {
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let mut outside = job("two", Scenario::Edit, &[]);
+    outside.scope = vec!["elsewhere".into()];
+    let draft = Draft {
+        project,
+        description: "Work to discard".into(),
+        work: vec![job("one", Scenario::Edit, &[]), outside.clone(), outside],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    let refuse = |action| {
+        let error = runtime::send(&paths, &action).unwrap().error;
+        error.expect("must be refused")
+    };
+    let state = until(&paths, "finished edits", |s| {
+        s.workers[&id(1)].needs_consent()
+            && s.workers[&id(2)].needs_consent()
+            && s.workers[&id(0)].workspace.as_ref().unwrap().merged
+    });
+    let tip = state.tasks[&task].combined.as_ref().unwrap().tip.clone();
+    // Work that was not killed is never offered for deletion.
+    assert!(refuse(Action::ViewChanges(task)).contains("left no files"));
+    ask(
+        &paths,
+        Action::Kill {
+            task,
+            worker: Some(id(1)),
+        },
+    );
+    until(&paths, "a confirmed kill", |s| {
+        s.workers[&id(1)].kill_label() == Some("Killed")
+    });
+    let killed = tree(&paths, task, Some(id(1)));
+    let extra = killed.path.join("draft note.txt");
+    fs::write(&extra, "one").unwrap();
+    let exclude = git(&killed.path, &["rev-parse", "--git-path", "info/exclude"]);
+    fs::write(killed.path.join(exclude), "*.log\n").unwrap();
+    fs::write(killed.path.join("run.log"), "log").unwrap();
+
+    let view = || ask(&paths, Action::ViewChanges(task)).changes.unwrap();
+    let shown = view();
+    assert_eq!(shown.items.len(), 1);
+    let item = &shown.items[0];
+    assert_eq!((item.worker, &item.branch), (id(1), &killed.branch));
+    assert_eq!(item.found.head, git(&repo, &["rev-parse", &killed.branch]));
+    assert_eq!(item.found.steps.len(), 1);
+    assert_eq!(item.found.files, ["mandoor-simulation/two.md"]);
+    assert_eq!(item.found.left, ["draft note.txt"]);
+    assert_eq!(item.found.ignored, ["run.log"]);
+    // The same name with other content needs another look.
+    fs::write(&extra, "other content").unwrap();
+    assert!(refuse(Action::DiscardChanges(shown)).contains("files changed"));
+    // A user's lock wins, and nothing is lost.
+    let path = killed.path.to_str().unwrap();
+    git(&repo, &["worktree", "lock", path]);
+    ask(&paths, Action::DiscardChanges(view()));
+    until(&paths, "a kept worktree", |s| {
+        matches!(&s.workers[&id(1)].workspace.as_ref().unwrap().place,
+            Place::Kept(why) if why.contains("locked"))
+    });
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "other content");
+    git(&repo, &["worktree", "unlock", path]);
+    // The next runtime finishes what the user confirmed.
+    ask(&paths, Action::DiscardChanges(view()));
+    drop(process);
+    let _process = start(&paths);
+    let state = until(&paths, "deleted changes", |s| {
+        s.workers[&id(1)].workspace.as_ref().unwrap().place == Place::Removed
+    });
+    assert!(!killed.path.exists());
+    assert!(git(&repo, &["branch", "--list", &killed.branch]).is_empty());
+    // Everything else is where it was.
+    assert!(tree(&paths, task, Some(id(2))).path.is_dir());
+    assert!(state.workers[&id(2)].needs_consent());
+    let combined = tree(&paths, task, None);
+    assert_eq!(git(&combined.path, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(checkout(&repo), before);
+    refuse(Action::ViewChanges(task));
+    assert!(state.can_restart(&state.workers[&id(1)]));
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&timeline).unwrap();
+    assert!(text.contains("You discarded the changes of two #"));
+}
+
+#[test]
+fn a_discard_rechecks_the_files_before_it_deletes_them() {
+    let (_dir, repo, _paths, _process, _project) = lab("git log -1");
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let killed = worktree::Tree {
+        path: repo.parent().unwrap().join("killed"),
+        branch: "mandoor/test/killed".into(),
+    };
+    worktree::create(&repo, &killed, &base).unwrap();
+    let read = || worktree::contents(&repo, &killed, &base).unwrap().unwrap();
+    let discard =
+        |c: &worktree::Contents| worktree::discard(&repo, &killed, &base, &c.head, c.mark);
+    let seen = read();
+    fs::write(killed.path.join("late.txt"), "late").unwrap();
+    assert!(discard(&seen).unwrap_err().to_string().contains("changed"));
+    assert!(killed.path.join("late.txt").exists());
+    let seen = read();
+    git(&killed.path, &["add", "."]);
+    git(
+        &killed.path,
+        &["commit", "--quiet", "--no-verify", "-m", "Late"],
+    );
+    assert!(discard(&seen).is_err() && killed.path.exists());
+    discard(&read()).unwrap();
+    assert!(!killed.path.exists());
+    assert!(git(&repo, &["branch", "--list", &killed.branch]).is_empty());
+}
+
+#[test]
+fn a_running_writer_outside_its_scope_warns_without_being_stopped() {
+    let (_dir, _repo, paths, _process, project) = lab("git log -1");
+    let scoped = |role: &str, scope: &str| {
+        let mut work = job(role, Scenario::SlowEdit, &[]);
+        work.scope = vec![scope.into()];
+        work
+    };
+    let draft = Draft {
+        project,
+        description: "Stay in scope".into(),
+        work: vec![
+            scoped("one", "elsewhere"),
+            scoped("two", "mandoor-simulation"),
+            scoped("check", "src"),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    let state = until(&paths, "warnings while they run", |s| {
+        [0, 2]
+            .iter()
+            .all(|n| !s.workers[&id(*n)].off_track.is_empty())
+    });
+    let w = &state.workers[&id(0)];
+    assert_eq!(w.off_track, ["mandoor-simulation/one.md"]);
+    assert_eq!(w.status(), Status::Running);
+    assert!(w.workspace.as_ref().unwrap().head.is_none());
+    // The user stops one of them. The other finishes and waits for consent.
+    ask(
+        &paths,
+        Action::Kill {
+            task,
+            worker: Some(id(2)),
+        },
+    );
+    let state = until(&paths, "the decision of the user", |s| {
+        s.workers[&id(0)].needs_consent()
+            && s.workers[&id(1)].workspace.as_ref().unwrap().merged
+            && s.workers[&id(2)].kill_label() == Some("Killed")
+    });
+    assert!(state.workers[&id(1)].off_track.is_empty());
+    assert!(!state.workers[&id(2)].workspace.as_ref().unwrap().merged);
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&timeline).unwrap();
+    assert_eq!(text.matches("may be off track").count(), 2);
+    assert!(text.contains("outside its write scope: mandoor-simulation/one.md"));
+}
+
+#[test]
+fn a_pause_lets_the_running_edit_end_and_starts_nothing_new() {
+    let (_dir, _repo, paths, _process, project) = lab("git log -1");
+    let draft = Draft {
+        project,
+        description: "Pause between edits".into(),
+        work: vec![
+            job("one", Scenario::SlowEdit, &[]),
+            job("two", Scenario::Edit, &[0]),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let (first, second) = (task * 100, task * 100 + 1);
+    until(&paths, "a running edit", |s| {
+        s.workers[&first].status() == Status::Running
+    });
+    // Let the edit begin. It takes four seconds.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    ask(&paths, Action::Pause { task, worker: None });
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    assert_eq!(state.workers[&first].hold_label(), Some("Pausing"));
+    assert_eq!(state.workers[&second].hold_label(), Some("Paused"));
+    until(&paths, "the end of the edit", |s| {
+        let w = &s.workers[&first];
+        w.hold.is_none() && w.workspace.as_ref().unwrap().merged
+    });
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    let w = &state.workers[&second];
+    assert!(w.status() == Status::Queued && w.workspace.is_none());
+    ask(&paths, Action::Continue { task, worker: None });
+    until(&paths, "the second edit", |s| {
+        s.workers[&second]
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.merged)
+    });
+}
+
+#[test]
+fn a_rejected_result_returns_to_its_owner_and_old_evidence_expires() {
+    use mandoor::criteria::{Criterion, Progress};
+
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    // The fixture has edits of the user that must stay as they are.
+    let before = checkout(&repo);
+    let criterion = |text: &str, owner| Criterion {
+        text: text.into(),
+        check: "Compare 25 order IDs".into(),
+        owner: Some(owner),
+        verifier: Some(2),
+    };
+    let mut failing = job("check", Scenario::Fail, &[0, 1]);
+    failing.assignment.instructions = "Look only".into();
+    let draft = Draft {
+        project,
+        description: "Export filtered orders".into(),
+        work: vec![
+            job("one", Scenario::Edit, &[]),
+            job("two", Scenario::Edit, &[]),
+            failing,
+        ],
+        criteria: vec![criterion("All orders", 0), criterion("A button", 1)],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let (api, page, tester) = (task * 100, task * 100 + 1, task * 100 + 2);
+    let at = |s: &State, n: usize| s.progress(&s.tasks[&task], n);
+    let first = until(&paths, "the rejection", |s| at(s, 0) == Progress::Rejected);
+    let found = first.verdict(&first.tasks[&task], 0).unwrap();
+    assert_eq!((found.owner, found.worker), (api, tester));
+    let old = first.tasks[&task].combined.as_ref().unwrap().tip.clone();
+    assert_eq!(found.revision.as_ref(), Some(&old));
+    assert!(first.workers[&page].workspace.as_ref().unwrap().merged);
+
+    // The offer names only the owner and the worker that used its result.
+    let offer = |text: &str| Action::OfferReturn {
+        task,
+        criterion: 0,
+        correction: text.into(),
+    };
+    let refused = |action: Action| {
+        mandoor::runtime::send(&paths, &action)
+            .unwrap()
+            .error
+            .unwrap()
+    };
+    assert!(refused(offer(" ")).contains("Write what to do"));
+    let shown = ask(&paths, offer("Read every page")).returning.unwrap();
+    let ids: Vec<_> = shown.items.iter().map(|item| item.worker).collect();
+    assert_eq!(ids, [api, tester]);
+    assert!(shown.items[0].config.context.contains("Read every page"));
+    assert!(!shown.items[1].config.context.contains("Read every page"));
+    let mut changed = shown.clone();
+    changed.items.pop();
+    assert!(refused(Action::Return(changed)).contains("Review the return again"));
+    ask(&paths, Action::Return(shown.clone()));
+    assert!(
+        mandoor::runtime::send(&paths, &Action::Return(shown))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    drop(process);
+    let _again = start(&paths);
+
+    let last = until(&paths, "the corrected result", |s| {
+        let (api, tester) = (s.latest(api).unwrap(), s.latest(tester).unwrap());
+        // Nobody may pass on the evidence of the earlier attempt.
+        assert!(at(s, 0) != Progress::Passed || (api.done() && tester.done()));
+        at(s, 0) == Progress::Passed && at(s, 1) == Progress::Passed
+    });
+    let record = &last.tasks[&task];
+    assert_eq!(record.workers.len(), 5, "One correction and one new check");
+    let now = last.verdict(record, 0).unwrap();
+    assert_ne!(now.revision.as_ref(), Some(&old));
+    assert_eq!(now.owner, last.workers[&api].replaced_by.unwrap());
+    assert!(last.workers[&page].replaced_by.is_none());
+    assert_eq!(record.verdicts.iter().filter(|v| !v.passed).count(), 2);
+    assert!(refused(offer("Again")).contains("not rejected"));
+    // The user's own checkout never changed.
+    assert_eq!(checkout(&repo), before);
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&timeline).unwrap();
+    assert!(text.contains("rejected result 1") && text.contains("found result 1 to be met"));
+    assert!(text.contains("You returned it for correction"));
+}
+
+#[test]
+fn paused_work_resumes_only_in_an_unchanged_worktree() {
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let draft = Draft {
+        project,
+        description: "Pause before the edit".into(),
+        work: vec![
+            job("one", Scenario::SlowEdit, &[]),
+            job("two", Scenario::Edit, &[0]),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let second = task * 100 + 1;
+    // The edit waits for this update, so the pause comes before it.
+    let update = mandoor::steer::Draft {
+        task,
+        workers: vec![second],
+        text: "Keep the old name".into(),
+        ..Default::default()
+    };
+    let shown = ask(&paths, Action::ReviewUpdate(update)).update.unwrap();
+    ask(&paths, Action::SendUpdate(shown));
+    until(&paths, "a worker that waits for its update", |s| {
+        let w = &s.workers[&second];
+        w.status() == Status::Running && s.awaits_update(w)
+    });
+    let worker = Some(second);
+    ask(&paths, Action::Pause { task, worker });
+    let paused = until(&paths, "the pause", |s| {
+        s.workers[&second].hold_label() == Some("Paused")
+    });
+    let workspace = paused.workers[&second].workspace.as_ref().unwrap();
+    assert!(workspace.head.is_none());
+    drop(process);
+    let _again = start(&paths);
+
+    let path = paths.0.join(format!("worktrees/{task}/{second}"));
+    let resume = || runtime::send(&paths, &Action::Continue { task, worker }).unwrap();
+    let refused = || {
+        let error = resume().error.unwrap();
+        assert!(error.contains("cannot resume"), "{error}");
+        let state = ask(&paths, Action::Get).view.unwrap().state;
+        assert_eq!(state.workers[&second].hold_label(), Some("Paused"));
+    };
+    fs::write(path.join("foreign.txt"), "Not from the worker").unwrap();
+    refused();
+    git(&path, &["add", "foreign.txt"]);
+    let quiet = ["-c", "core.hooksPath=/dev/null"];
+    git(&path, &[&quiet[..], &["commit", "-qm", "Foreign"]].concat());
+    refused();
+    git(&path, &["reset", "--quiet", "--hard", &workspace.base]);
+    assert!(resume().error.is_none());
+    let done = until(&paths, "the edit", |s| {
+        s.workers[&second].workspace.as_ref().unwrap().merged
+    });
+    let files = &done.workers[&second].workspace.as_ref().unwrap().files;
+    assert!(!files.iter().any(|f| f == "foreign.txt"));
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn an_edit_that_missed_a_correction_is_not_combined() {
+    use mandoor::steer::{Draft as Update, Receipt};
+
+    let (_dir, repo, paths, _process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let draft = Draft {
+        project,
+        description: "Correct a running edit".into(),
+        work: vec![
+            job("one", Scenario::SlowEdit, &[]),
+            job("two", Scenario::SlowEdit, &[]),
+            job("check", Scenario::Complete, &[0]),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    until(&paths, "running edits", |s| {
+        (0..2).all(|n| s.workers[&id(n)].status() == Status::Running)
+    });
+    // Let both edits begin. They take four seconds.
+    thread::sleep(Duration::from_millis(700));
+    let send = |worker, replaces: &str| {
+        let update = Update {
+            task,
+            workers: vec![worker],
+            replaces: replaces.into(),
+            text: "Use the new name".into(),
+            ..Default::default()
+        };
+        let shown = ask(&paths, Action::ReviewUpdate(update)).update.unwrap();
+        ask(&paths, Action::SendUpdate(shown));
+    };
+    // Pausing keeps the updates from arriving while the edits run.
+    ask(&paths, Action::Pause { task, worker: None });
+    send(id(0), "Use the old name");
+    send(id(1), "");
+    let state = until(&paths, "both edits", |s| {
+        (0..2).all(|n| s.workers[&id(n)].status() == Status::Completed)
+            && s.workers[&id(1)].workspace.as_ref().unwrap().merged
+    });
+    let late = &state.workers[&id(0)];
+    let workspace = late.workspace.as_ref().unwrap();
+    assert!(!workspace.merged && workspace.head.is_some());
+    let why = workspace.blocked.as_ref().unwrap();
+    assert!(why.contains("without confirming your correction"), "{why}");
+    let receipts: Vec<_> = state.tasks[&task]
+        .updates
+        .iter()
+        .map(|u| u.deliveries[0].receipt)
+        .collect();
+    assert_eq!(receipts, [Receipt::Failed; 2]);
+
+    // The work that needs it waits for a new attempt.
+    ask(&paths, Action::Continue { task, worker: None });
+    thread::sleep(Duration::from_millis(900));
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    assert_eq!(state.workers[&id(2)].status(), Status::Queued);
+    ask(&paths, Action::Retry(id(0)));
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    let fresh = &state.workers[&state.workers[&id(0)].replaced_by.unwrap()];
+    assert_eq!(state.updates_left_behind(fresh), Some(id(0)));
+    assert_eq!(state.updates_left_behind(&state.workers[&id(2)]), None);
+    let state = until(&paths, "the end", |s| {
+        s.matches(&s.tasks[&task], Status::Completed)
+    });
+    let again = state.workers[&id(0)].replaced_by.unwrap();
+    assert!(state.workers[&again].workspace.as_ref().unwrap().merged);
+    // Nothing was sent to the new attempt by itself.
+    let sent = state.tasks[&task]
+        .updates
+        .iter()
+        .flat_map(|u| &u.deliveries);
+    assert!(
+        sent.into_iter()
+            .all(|d| d.receipt == Receipt::Failed && d.to.worker != again)
+    );
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn a_lost_receipt_for_a_correction_keeps_the_edit_apart() {
+    use mandoor::steer::{Draft as Update, Receipt};
+
+    let (_dir, _repo, paths, mut process, project) = lab("git log -1");
+    let draft = Draft {
+        project,
+        description: "Lose a receipt".into(),
+        work: vec![
+            job("one", Scenario::SlowEdit, &[]),
+            job("two", Scenario::Edit, &[0]),
+        ],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let second = task * 100 + 1;
+    let correct = |text: &str| {
+        let update = Update {
+            task,
+            workers: vec![second],
+            replaces: "Use the old name".into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        let shown = ask(&paths, Action::ReviewUpdate(update)).update.unwrap();
+        ask(&paths, Action::SendUpdate(shown));
+    };
+    correct("Use the new name");
+    let receipt = |s: &State, n: usize| s.tasks[&task].updates[n].deliveries[0].receipt;
+    until(&paths, "a sent correction", |s| {
+        receipt(s, 0) == Receipt::Sent
+    });
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    process = start(&paths);
+    let state = until(&paths, "the edit", |s| {
+        s.workers[&second].status() == Status::Completed
+    });
+    assert_eq!(receipt(&state, 0), Receipt::Unconfirmed);
+    let workspace = state.workers[&second].workspace.as_ref().unwrap();
+    assert!(workspace.blocked.is_some() && !workspace.merged);
+    drop(process);
 }

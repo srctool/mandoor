@@ -11,24 +11,58 @@ fn priority(status: Status) -> u8 {
     }
 }
 
-// Build one row per project in a single pass over the worker history.
-pub(super) fn activity(state: &State) -> Vec<(&Project, Vec<Id>)> {
-    let mut by_project = BTreeMap::<Id, Vec<Id>>::new();
-    for w in state.workers.values().filter(|w| w.visible()) {
-        by_project.entry(w.project).or_default().push(w.id);
+pub(super) struct Activity<'a> {
+    project: &'a Project,
+    pub(super) workers: Vec<Id>,
+    pub(super) releases: Vec<Id>,
+}
+impl Activity<'_> {
+    fn active(&self) -> bool {
+        !self.workers.is_empty() || !self.releases.is_empty()
     }
-    let mut projects = state
+}
+
+// A release decision belongs to the whole task. Keep it visible even when
+// the last worker has finished, without inventing an occupied slot.
+pub(super) fn activity(state: &State) -> Vec<Activity<'_>> {
+    let mut rows: BTreeMap<_, _> = state
         .projects
-        .values()
-        .map(|p| {
-            let mut ids = by_project.remove(&p.id).unwrap_or_default();
-            ids.sort_by_key(|id| priority(state.workers[id].status()));
-            (p, ids)
+        .iter()
+        .map(|(id, project)| {
+            (
+                *id,
+                Activity {
+                    project,
+                    workers: vec![],
+                    releases: vec![],
+                },
+            )
         })
-        .collect::<Vec<_>>();
-    projects.sort_by_key(|(_, ids)| {
-        ids.first()
-            .map_or(6, |id| priority(state.workers[id].status()))
+        .collect();
+    for w in state.workers.values().filter(|w| w.visible()) {
+        if let Some(row) = rows.get_mut(&w.project) {
+            row.workers.push(w.id);
+        }
+    }
+    for t in state.tasks.values().filter(|t| state.awaiting_release(t)) {
+        if let Some(row) = rows.get_mut(&t.project) {
+            row.releases.push(t.id);
+        }
+    }
+    let mut projects: Vec<_> = rows.into_values().collect();
+    for entry in &mut projects {
+        entry
+            .workers
+            .sort_by_key(|id| priority(state.display_status(&state.workers[id])));
+    }
+    projects.sort_by_key(|row| {
+        if row.releases.is_empty() {
+            row.workers
+                .first()
+                .map_or(6, |id| priority(state.display_status(&state.workers[id])))
+        } else {
+            0
+        }
     });
     projects
 }
@@ -40,27 +74,41 @@ impl Ui {
         let hover = t.secondary;
         let mut list = panel(cx).p_0().gap_0().overflow_hidden();
         let projects = activity(state);
-        let active = projects.partition_point(|(_, ids)| !ids.is_empty());
+        let active = projects.partition_point(Activity::active);
         let idle = projects.len() - active;
         let can_hide = active > 0 && idle > 0;
         let open_idle = projects[active..]
             .iter()
-            .any(|(p, _)| Some(p.id) == self.graph.open_project);
+            .any(|row| Some(row.project.id) == self.graph.open_project);
         let show_idle = !can_hide || self.graph.show_idle || open_idle;
-        for (idx, (project, ids)) in projects.into_iter().enumerate() {
+        for (
+            idx,
+            Activity {
+                project,
+                workers: ids,
+                releases,
+            },
+        ) in projects.into_iter().enumerate()
+        {
             let pid = project.id;
             let open = self.graph.open_project == Some(pid);
-            if ids.is_empty() && !show_idle {
+            if ids.is_empty() && releases.is_empty() && !show_idle {
                 continue;
             }
             let used = ids
                 .iter()
-                .filter(|id| state.workers[id].status().occupied())
+                .filter(|id| state.workers[id].occupies_slot())
                 .count();
             let limit = project.limit();
             let mut states = row().flex_wrap().flex_1().min_w_0();
-            if ids.is_empty() {
+            if ids.is_empty() && releases.is_empty() {
                 states = states.child(hint("Idle", cx));
+            }
+            if !releases.is_empty() {
+                states = states.child(
+                    hint(format!("Need Approval · {} release(s)", releases.len()), cx)
+                        .text_color(tone(Status::WaitingApproval, cx)),
+                );
             }
             for (s, n) in counts(state, &ids) {
                 states = states.child(
@@ -124,13 +172,32 @@ impl Ui {
             if !open {
                 continue;
             }
+            for task in releases {
+                list = list.child(
+                    row()
+                        .pl_8()
+                        .pr_3()
+                        .py_2()
+                        .child(heading(format!("Release decision · Task #{task}")))
+                        .child(pad())
+                        .child(crate::ui::tasks::review_release(
+                            task,
+                            &state.tasks[&task].project_name,
+                            cx,
+                        )),
+                );
+            }
             for id in ids {
                 let worker = &state.workers[&id];
                 let task = worker.task;
                 list = list.child(
                     control(
                         format!("activity-worker-{id}"),
-                        format!("{} #{id} · {}", worker.config.name, worker.status().label()),
+                        format!(
+                            "{} #{id} · {}",
+                            worker.config.name,
+                            state.display_status(worker).label()
+                        ),
                         cx,
                     )
                     .justify_start()
@@ -152,7 +219,7 @@ impl Ui {
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(tag(worker.status(), cx))
+                    .child(tag(state.display_status(worker), cx))
                     .child(Icon::ChevronRight)
                     .on_click(cx.listener(move |ui, _, _, cx| {
                         ui.open_worker(task, id);

@@ -8,9 +8,23 @@ use std::{
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
-    let exe = env::current_exe().unwrap();
+    let exe = env::current_exe().unwrap().canonicalize().unwrap();
+    // Only inspect directories created beside this disposable fixture.
+    let profile = env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| {
+            path.parent() == exe.parent()
+                && path
+                    .file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("fake-home-"))
+        });
     if args == ["login", "status"] {
-        if exe.with_extension("offline").exists() {
+        if exe.with_extension("offline").exists()
+            || (profile.is_none() && exe.with_extension("default-signed-out").exists())
+            || profile
+                .as_ref()
+                .is_some_and(|p| p.join("signed-out").exists())
+        {
             process::exit(1)
         }
         return;
@@ -51,6 +65,10 @@ fn main() {
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();
     assert!(prompt.contains("Scoped context") && prompt.contains("Reference example"));
+    if prompt.ends_with("isolation") {
+        assert!(profile.is_some(), "Lost the selected account");
+        assert!(!prompt.contains("private-profile") && !prompt.contains("fake-home-"));
+    }
     assert!(prompt.starts_with("Read-only Ask") || prompt.starts_with("Read-only Plan"));
     assert_eq!(
         prompt.contains("```mandoor-work") && prompt.contains("Available roles: "),
@@ -85,6 +103,21 @@ fn main() {
     };
     println!(r#"{{"type":"thread.started","thread_id":"{session}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    if let Some(home) = profile {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("sent"))
+            .unwrap()
+            .write_all(b"1")
+            .unwrap();
+        if home.join("exhausted").exists() {
+            println!(
+                r#"{{"type":"turn.failed","error":{{"code":"insufficient_quota","message":"private-provider-data"}}}}"#
+            );
+            return;
+        }
+    }
     println!(
         r#"{{"type":"item.completed","item":{{"type":"reasoning","text":"private-reasoning"}}}}"#
     );

@@ -113,7 +113,7 @@ impl Motion {
 pub(super) fn counts(state: &State, ids: &[Id]) -> Vec<(Status, usize)> {
     let mut counts = Vec::new();
     for id in ids {
-        let status = state.workers[id].status();
+        let status = state.display_status(&state.workers[id]);
         if let Some((_, count)) = counts.iter_mut().find(|(s, _)| *s == status) {
             *count += 1;
         } else {

@@ -4,6 +4,9 @@ use mandoor::paths::{APP_ID, NAME, PRODUCTION};
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
+    /// Only offered where sounds can play.
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
+    Mute,
     Open,
     Quit,
 }
@@ -41,6 +44,30 @@ fn pixels() -> anyhow::Result<Vec<u8>> {
     )
 }
 
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Menus belong to the main thread, where the whole UI runs.
+    static MUTE: std::cell::RefCell<Option<tray_icon::menu::CheckMenuItem>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// The saved choice decides, not the click.
+pub(super) fn show_muted(muted: bool) {
+    #[cfg(target_os = "macos")]
+    MUTE.with_borrow(|item| {
+        if let Some(item) = item {
+            item.set_checked(muted);
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = muted;
+}
+pub(super) fn shows_muted() -> bool {
+    #[cfg(target_os = "macos")]
+    return MUTE.with_borrow(|item| item.as_ref().is_some_and(|item| item.is_checked()));
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 #[cfg(any(target_os = "macos", windows))]
 pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<tray_icon::TrayIcon> {
     use tray_icon::{
@@ -49,7 +76,16 @@ pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<tray_icon::Tra
     };
     let open = MenuItem::new(format!("Open {NAME}"), true, None);
     let quit = MenuItem::new(format!("Quit {NAME} UI"), true, None);
+    #[cfg(not(target_os = "macos"))]
     let menu = Menu::with_items(&[&open, &quit])?;
+    #[cfg(target_os = "macos")]
+    let mute = tray_icon::menu::CheckMenuItem::new("Mute sounds", true, false, None);
+    #[cfg(target_os = "macos")]
+    let menu = Menu::with_items(&[&open, &mute, &quit])?;
+    #[cfg(target_os = "macos")]
+    let mute_id = mute.id().clone();
+    #[cfg(target_os = "macos")]
+    MUTE.set(Some(mute));
     let open_id = open.id().clone();
     let quit_id = quit.id().clone();
     let icon = TrayIconBuilder::new()
@@ -64,6 +100,10 @@ pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<tray_icon::Tra
             let _ = tx.try_send(Action::Open);
         } else if event.id == quit_id {
             let _ = tx.try_send(Action::Quit);
+        }
+        #[cfg(target_os = "macos")]
+        if event.id == mute_id {
+            let _ = tx.try_send(Action::Mute);
         }
     }));
     Ok(icon)
@@ -113,7 +153,7 @@ impl ksni::Tray for Indicator {
 pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<ksni::Handle<Indicator>> {
     use ksni::TrayMethods;
     let mut data = pixels()?;
-    for rgba in data.chunks_exact_mut(4) {
+    for rgba in data.as_chunks_mut::<4>().0 {
         rgba.rotate_right(1); // StatusNotifierItem requires ARGB in network order.
     }
     let icon = ksni::Icon {
