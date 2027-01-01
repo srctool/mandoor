@@ -369,7 +369,7 @@ impl Engine {
         let text = format!("Mandoor could not record the next step of this worker. {why}");
         // A step that fails on every tick is logged once.
         if self.problems.get(&id) != Some(&text) {
-            eprintln!("Worker {id}: {text}");
+            crate::logs::note(format_args!("Worker {id}: {text}"));
             self.problems.insert(id, text.clone());
         }
         let w = self.state.worker(id)?;

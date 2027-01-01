@@ -237,7 +237,9 @@ impl Pool {
                 && let (task, Some(worker)) = job.key
                 && let Err(err) = checks::ask_to_stop(paths, task, worker)
             {
-                eprintln!("Cannot stop the check of worker {worker}: {err:#}");
+                crate::logs::note(format_args!(
+                    "Cannot stop the check of worker {worker}: {err:#}"
+                ));
             }
             let busy = self
                 .jobs

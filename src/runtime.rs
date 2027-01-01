@@ -286,7 +286,7 @@ impl Service {
         };
         service.reload();
         if let Err(err) = crate::attachments::clean(&service.paths, &service.engine.state) {
-            eprintln!("Cannot remove old attachments: {err:#}");
+            crate::logs::note(format_args!("Cannot remove old attachments: {err:#}"));
         }
         Ok(service)
     }
@@ -394,7 +394,7 @@ impl Service {
             if self.engine.save_held(&self.paths).is_err() {
                 return Ok(true);
             }
-            eprintln!("The journal was saved again");
+            crate::logs::note(format_args!("The journal was saved again"));
             self.saved();
         }
         self.save_history()?;
@@ -416,7 +416,7 @@ impl Service {
             // Workers may have ended by now and cannot report it again. Keep
             // their results, and let nothing else happen before they are saved.
             Err(err) if self.engine.unsaved().is_some() => {
-                eprintln!("Cannot save the journal: {err:#}");
+                crate::logs::note(format_args!("Cannot save the journal: {err:#}"));
                 self.save = Instant::now();
             }
             Err(err) => return Err(err),
@@ -1006,7 +1006,9 @@ impl Service {
                 if let Some(id) = removed
                     && let Err(err) = crate::memory::remove(&self.paths, id)
                 {
-                    eprintln!("Cannot remove the notes of project {id}: {err:#}");
+                    crate::logs::note(format_args!(
+                        "Cannot remove the notes of project {id}: {err:#}"
+                    ));
                 }
             }
         }
@@ -1087,7 +1089,9 @@ pub fn frame(action: &Action) -> Result<Vec<u8>> {
 /// Any build may ask an idle runtime to make room for it.
 fn read_frame(bytes: &[u8]) -> Result<Action, String> {
     let unknown = |err: serde_json::Error| {
-        eprintln!("Unreadable command: {err}");
+        // The full error can quote the command, which may hold a prompt.
+        let (kind, at) = (err.classify(), err.column());
+        crate::logs::note(format_args!("Unreadable command: {kind:?} at byte {at}"));
         "The runtime did not understand this command. Quit Mandoor and open it again.".to_owned()
     };
     let frame: Frame = serde_json::from_slice(bytes).map_err(unknown)?;
@@ -1227,11 +1231,13 @@ pub fn serve(paths: Paths) -> Result<()> {
                         .name("mandoor-ipc".into())
                         .spawn(move || {
                             if let Err(err) = exchange(stream, tx) {
-                                eprintln!("Client connection: {err:#}");
+                                crate::logs::note(format_args!("Client connection: {err:#}"));
                             }
                         }) {
                         Ok(client) => clients.push(client),
-                        Err(err) => eprintln!("Cannot start client handler: {err}"),
+                        Err(err) => {
+                            crate::logs::note(format_args!("Cannot start client handler: {err}"))
+                        }
                     }
                 }
             }
@@ -1241,7 +1247,7 @@ pub fn serve(paths: Paths) -> Result<()> {
             Err(e) => {
                 let kind = Some(e.kind());
                 if trouble != kind {
-                    eprintln!("Cannot accept a client: {e}");
+                    crate::logs::note(format_args!("Cannot accept a client: {e}"));
                     trouble = kind;
                 }
             }
@@ -1325,10 +1331,7 @@ pub fn connect(paths: &Paths) -> Result<Response> {
     }
     paths.prepare()?;
     let log_path = paths.0.join("logs/runtime.log");
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    let log = crate::logs::open(&log_path)?;
     let mut command = Command::new(std::env::current_exe()?);
     detach(&mut command);
     let mut child = command

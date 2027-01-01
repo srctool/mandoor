@@ -306,10 +306,11 @@ pub struct Health {
 
 fn clean(text: &str) -> Result<String> {
     ensure!(text.len() <= MAX_ANSWER, "The answer exceeded 64 KiB");
-    Ok(text
+    let text: String = text
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect())
+        .collect();
+    Ok(crate::logs::clean(&text))
 }
 
 fn read_events(
@@ -823,7 +824,7 @@ impl Pool {
                     if err.is::<NoQuota>() {
                         (Status::WaitingInput, NoQuota.to_string())
                     } else {
-                        (Status::Failed, format!("{err:#}"))
+                        (Status::Failed, crate::logs::clean(&format!("{err:#}")))
                     }
                 });
             let _ = tx.send(Signal::End(status, message));
@@ -1024,5 +1025,13 @@ mod tests {
             let error = read_events(data.as_bytes(), &tx, &Monitor::new()).unwrap_err();
             assert!(!error.to_string().contains("private"));
         }
+    }
+
+    #[test]
+    fn a_key_in_an_answer_is_removed_before_it_is_reported() {
+        let key = format!("ghp_{}", "A1b2".repeat(9));
+        // Control characters go first, so they cannot split a key.
+        let text = format!("Found {}\u{7}{} here", &key[..12], &key[12..]);
+        assert_eq!(clean(&text).unwrap(), "Found [key removed] here");
     }
 }

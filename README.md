@@ -279,6 +279,12 @@ If the disk is full or the data folder cannot be written, the runtime keeps runn
 
 If one worker reaches a state that Mandoor cannot record, only that worker stops and shows the reason. Other workers and projects continue.
 
+### Runtime log
+
+The runtime writes problems to `logs/runtime.log` in the data folder, one line each with its time in UTC. This includes crashes and failed saves. Prompts and answers are not logged. A log over 1 MB is set aside as `runtime.old.log` at the next start, and only one older file is kept.
+
+Well-known key formats, such as GitHub, OpenAI, AWS, Google and Slack keys and private key blocks, are replaced with `[key removed]` in the log and in agent answers before they are saved. Other secrets are not recognized. Your own task descriptions, references and instructions are saved as you wrote them.
+
 ### After an update
 
 The window and the runtime are separate processes, so they can come from different versions. A newer window replaces an older runtime as soon as that runtime has no open work. Until then it names the version to open to finish or cancel the work. An older window never stops a newer runtime.

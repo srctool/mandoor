@@ -10,6 +10,7 @@ pub mod history;
 pub mod interview;
 pub mod journal;
 pub mod kill;
+pub mod logs;
 pub mod memory;
 pub mod mock;
 pub mod paths;
