@@ -1,9 +1,10 @@
 //! The atomic rename publishes the entire ordered event stream. A staged file
 //! is never a second source of truth, even if it happens to parse successfully.
 use crate::{
-    config::{CODEX, MOCK},
+    config::MOCK,
     engine::*,
     paths::{Paths, read_json, write_json},
+    providers,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,19 @@ impl Engine {
         }
         let mut recovered = BTreeSet::new();
         let mut unknown = Vec::new();
+        // Pre-binding journals cannot prove the input of an unfinished Git check.
+        let unbound = engine
+            .state
+            .workers
+            .values()
+            .filter(|w| {
+                !w.status().terminal()
+                    && w.status() != Status::Queued
+                    && w.review.is_none()
+                    && engine.state.review_tip(w).is_some()
+            })
+            .map(|w| w.id)
+            .collect::<Vec<_>>();
         for w in engine
             .state
             .workers
@@ -109,7 +123,9 @@ impl Engine {
             .filter(|w| !w.status().terminal())
         {
             recovered.insert(w.id);
-            if w.config.adapter == CODEX && w.status() == Status::Queued {
+            if providers::external(&w.config.adapter)
+                && (w.status() == Status::Queued || w.quota_blocked())
+            {
                 // Queued attempts have no side effects. Only the scheduler may
                 // admit them, after which the pinned CLI is checked again.
                 continue;
@@ -123,21 +139,37 @@ impl Engine {
                 w.progress.since = now;
             }
         }
-        if !unknown.is_empty() {
+        // Expiry is absolute. Reconcile before the first client sees the
+        // restored queue, even if project settings have since changed.
+        let expired = engine.state.workers.values().any(|w| {
+            w.config.adapter == MOCK && w.progress.request.as_ref().is_some_and(|r| r.expired(now))
+        });
+        let sent = engine
+            .state
+            .tasks
+            .values()
+            .flat_map(|t| &t.updates)
+            .flat_map(|u| &u.deliveries)
+            .any(|d| d.receipt == crate::steer::Receipt::Sent);
+        if !unknown.is_empty() || !unbound.is_empty() || expired || sent {
             engine.commit(paths, |e| {
+                e.lose_receipts(now)?;
+                for id in unbound {
+                    let message = "No combined revision was recorded for this check. Retry it before release.";
+                    e.transition_because(id, now, Status::Failed, message, None, Some(Reason::new(Author::Rule, message)))?;
+                }
+                e.expire_mock_requests(now)?;
                 for id in unknown {
                     let worker = e.state.worker(id)?;
-                    if worker.config.adapter == CODEX
+                    if providers::external(&worker.config.adapter)
                         && worker.backend_pid.is_none()
                         && worker.backend_session.is_none()
                     {
-                        e.transition(
-                            id,
-                            now,
-                            Status::Cancelled,
-                            "Codex prompt never dispatched. Review again after restart.",
-                            None,
-                        )?;
+                        let message = format!(
+                            "{} prompt never dispatched. Review again after restart.",
+                            providers::label(&worker.config.adapter)
+                        );
+                        e.transition(id, now, Status::Cancelled, &message, None)?;
                         continue;
                     }
                     e.transition(

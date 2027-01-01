@@ -128,7 +128,7 @@ impl Ui {
     pub(super) fn prompt_state(&self) -> Option<Entity<TextareaState>> {
         match self.fields.get("description")? {
             Field::Multi(state) => Some(state.clone()),
-            Field::Line(_) => None,
+            Field::Line(_) | Field::Model(_) => None,
         }
     }
     pub(super) fn project_files(&self) -> Option<&[String]> {

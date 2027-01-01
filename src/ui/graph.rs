@@ -477,7 +477,7 @@ impl Ui {
                 }
                 for id in ids {
                     let w = &state.workers[id];
-                    let status = w.status();
+                    let status = state.display_status(w);
                     let from = Position {
                         column: 2,
                         y: ordinate(instance, total, height),
@@ -629,11 +629,11 @@ impl Ui {
                 let task = w.task;
                 let mut line = row()
                     .flex_wrap()
-                    .child(tag(w.status(), cx))
+                    .child(tag(state.display_status(w), cx))
                     .child(heading(format!("#{worker}  ·  {}", w.config.agent)))
                     .child(hint(format!("Task #{task}  ·  Session {}", w.session), cx))
                     .child(pad());
-                if w.status() == Status::Failed {
+                if state.display_status(w) == Status::Failed {
                     line = line.child(button(
                         format!("review-{worker}"),
                         "Acknowledge",
@@ -655,7 +655,12 @@ impl Ui {
                     move |ui, _| ui.open_worker(task, worker),
                 ));
                 details = details.child(line);
-                if w.status() == Status::Queued || w.progress.request.is_some() {
+                if let Some(owner) = state.waiting_for_merge(w) {
+                    details = details.child(hint(
+                        format!("Waiting for worker #{owner} to finish integration"),
+                        cx,
+                    ));
+                } else if w.status() == Status::Queued || w.progress.request.is_some() {
                     details = details.child(hint(w.progress.message.clone(), cx));
                 }
             }
@@ -689,6 +694,7 @@ mod tests {
             mandoor::config::Role {
                 name: "QA".into(),
                 instructions: String::new(),
+                special: Default::default(),
             },
         );
         c.roles.insert("unassigned".into(), Default::default());
@@ -768,10 +774,6 @@ mod tests {
             .submit(
                 &coordinator,
                 Draft {
-                    release: false,
-                    attachments: vec![],
-                    repository: None,
-                    mode: Default::default(),
                     project,
                     description: "test".into(),
                     work: [
@@ -785,6 +787,7 @@ mod tests {
                     .map(|scenario| Work {
                         after: vec![],
                         scope: vec![],
+                        proposed: None,
                         scenario,
                         assignment: Assignment {
                             role: "tester".into(),
@@ -792,6 +795,7 @@ mod tests {
                         },
                     })
                     .collect(),
+                    ..Default::default()
                 },
                 0,
             )
@@ -800,7 +804,7 @@ mod tests {
         engine.tick(1300).unwrap();
         let ids = engine.state.tasks[&task].workers.clone();
         let rows = overview::activity(&engine.state);
-        assert_eq!(rows[0].1, [ids[1], ids[0], ids[3], ids[4], ids[2]]);
+        assert_eq!(rows[0].workers, [ids[1], ids[0], ids[3], ids[4], ids[2]]);
         assert_eq!(
             summary(&engine).unwrap(),
             vec![
@@ -810,6 +814,52 @@ mod tests {
                 (Failed, 2)
             ]
         );
+        // Graph and overview must include outstanding integration work
+        // even after the adapter session has released its slot.
+        let saved = engine.state.clone();
+        for (index, id) in ids.iter().enumerate() {
+            let w = engine.state.workers.get_mut(id).unwrap();
+            w.progress.status = Completed;
+            w.progress.request = None;
+            if index < 3 {
+                w.workspace = Some(Workspace {
+                    base: "a".repeat(40),
+                    head: Some("b".repeat(40)),
+                    files: vec![],
+                    merged: false,
+                    unexpected: if index == 0 {
+                        vec!["other".into()]
+                    } else {
+                        vec![]
+                    },
+                    accepted: false,
+                    blocked: (index == 2).then(|| "Conflict".into()),
+                    place: Place::Open,
+                });
+            }
+        }
+        assert_eq!(engine.state.occupied(), 0);
+        assert_eq!(
+            summary(&engine).unwrap(),
+            [(WaitingApproval, 1), (Running, 1), (Failed, 1)]
+        );
+        assert_eq!(
+            overview::activity(&engine.state)[0].workers,
+            [ids[0], ids[2], ids[1]]
+        );
+        for id in &ids {
+            engine.state.workers.get_mut(id).unwrap().workspace = None;
+        }
+        engine.state.tasks.get_mut(&task).unwrap().release = true;
+        let rows = overview::activity(&engine.state);
+        assert!(rows[0].workers.is_empty());
+        assert_eq!(rows[0].releases, [task]);
+        assert!(
+            engine
+                .state
+                .matches(&engine.state.tasks[&task], WaitingApproval)
+        );
+        engine.state = saved;
         engine.acknowledge(ids[3], 1400).unwrap();
         assert_eq!(
             summary(&engine).unwrap(),
@@ -825,7 +875,7 @@ mod tests {
         assert_eq!(summary(&engine).unwrap(), vec![(Failed, 1)]);
         engine.acknowledge(ids[4], 1600).unwrap();
         assert_eq!(summary(&engine), None);
-        assert!(overview::activity(&engine.state)[0].1.is_empty());
+        assert!(overview::activity(&engine.state)[0].workers.is_empty());
         assert!(engine.state.matches(&engine.state.tasks[&task], Failed));
         assert!(engine.acknowledge(ids[4], 1700).is_err());
     }

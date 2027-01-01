@@ -1,5 +1,6 @@
 //! Private Unix socket per flavor. Only this process can append runtime events.
 use crate::{
+    accounts::{self, Account},
     codex::{Binary, Pool},
     config::*,
     engine::*,
@@ -7,6 +8,7 @@ use crate::{
     paths::{APP_ID, Paths},
     platform::{UnixListener, UnixStream, detach},
     preflight::{self, Check, Report},
+    providers::{Installation, Installations, Pins, Provider},
     worktree::Repository,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +19,7 @@ use std::{
     io::{BufReader, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -41,7 +44,25 @@ pub enum Action {
         path: PathBuf,
     },
     ConfigureCodex(Option<PathBuf>),
+    ConfigureProvider(Provider, Option<Installation>),
+    SetSounds(crate::sounds::Sounds),
+    AddAccount(Account),
+    RemoveAccount(String),
+    ReviewAccount {
+        worker: Id,
+        account: Option<String>,
+    },
     Reload,
+    /// Every note of one project.
+    Memory(Id),
+    Remember(Id, crate::memory::Note),
+    /// How many days new prompts use a note. None means always.
+    KeepNotes(Id, Option<u32>),
+    ForgetExpired(Id, Vec<Id>),
+    Forget {
+        project: Id,
+        note: Id,
+    },
     Save(Project),
     Remove(Id),
     Preview(Draft),
@@ -51,6 +72,47 @@ pub enum Action {
     DiscardReview(Id),
     Reply(Reply),
     Cancel(Id),
+    /// End a worker, or everything in the task, without waiting for it.
+    Kill {
+        task: Id,
+        worker: Option<Id>,
+    },
+    KillReason {
+        task: Id,
+        text: String,
+    },
+    /// Read what killed work would get when it starts again.
+    OfferRestart {
+        task: Id,
+        worker: Option<Id>,
+        correction: String,
+    },
+    OfferReturn {
+        task: Id,
+        criterion: usize,
+        correction: String,
+    },
+    Return(Box<crate::criteria::Return>),
+    ReviewPlan(crate::replan::Plan),
+    Replan(Box<crate::replan::Review>),
+    /// One worker, or everything in the task that has not ended.
+    Pause {
+        task: Id,
+        worker: Option<Id>,
+    },
+    Continue {
+        task: Id,
+        worker: Option<Id>,
+    },
+    /// Read exactly what the chosen workers would receive.
+    ReviewUpdate(crate::steer::Draft),
+    SendUpdate(Box<crate::steer::Review>),
+    /// Read what killed work left in its worktrees.
+    ViewChanges(Id),
+    /// Delete exactly those worktrees and branches.
+    DiscardChanges(Box<crate::kill::Changes>),
+    /// Accept a restart exactly as it was shown.
+    Restart(Box<crate::kill::Restart>),
     CancelWorker {
         worker: Id,
         session: Id,
@@ -61,6 +123,13 @@ pub enum Action {
     Retry(Id),
     /// Retry with another role.
     Reassign(Id, String),
+    /// Read the checkpoint and the context another agent would get.
+    OfferHandoff {
+        worker: Id,
+        agent: String,
+    },
+    /// Accept an offer exactly as it was shown.
+    HandOff(Box<crate::handoff::Offer>),
     /// Combine a worker's changes outside its write scope.
     AcceptChanges(Id),
     /// Remove an ended attempt's worktree if nothing would be lost.
@@ -75,6 +144,12 @@ pub enum Action {
 }
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct View {
+    #[serde(default)]
+    pub sounds: crate::sounds::Sounds,
+    #[serde(default)]
+    pub provider_clis: Installations,
+    #[serde(default)]
+    pub codex_accounts: Vec<Account>,
     #[serde(default)]
     pub codex_cli: Option<PathBuf>,
     pub coordinator: Option<Coordinator>,
@@ -103,25 +178,57 @@ pub struct Response {
     #[serde(default)]
     pub checks: Vec<Check>,
     pub review_id: Option<Id>,
+    /// A local context preview never carries a capability to launch.
+    #[serde(default)]
+    pub preview_only: bool,
+    /// Notes for a review, or every note of a project.
+    #[serde(default)]
+    pub memory: Vec<crate::memory::Recalled>,
+    #[serde(default)]
+    pub keep_days: Option<u32>,
+    /// What the reviewed brief leaves open or answers.
+    #[serde(default)]
+    pub questions: Vec<crate::interview::Question>,
+    #[serde(default)]
+    pub suggestions: Vec<crate::suggest::Suggestion>,
     #[serde(default)]
     pub timeline: Option<crate::timeline::Timeline>,
+    #[serde(default)]
+    pub handoff: Option<Box<crate::handoff::Offer>>,
+    #[serde(default)]
+    pub restart: Option<Box<crate::kill::Restart>>,
+    #[serde(default)]
+    pub changes: Option<Box<crate::kill::Changes>>,
+    #[serde(default)]
+    pub update: Option<Box<crate::steer::Review>>,
+    #[serde(default)]
+    pub returning: Option<Box<crate::criteria::Return>>,
+    #[serde(default)]
+    pub replan: Option<Box<crate::replan::Review>>,
     pub saved: Option<Id>,
     pub error: Option<String>,
 }
 // Keep only the latest review in memory. A stale window must review again.
 struct Review {
-    binary: Option<Binary>,
+    answers: Vec<crate::memory::Note>,
+    switch: Option<Id>,
+    roles: Vec<String>,
+    pins: Pins,
     repository: Option<Repository>,
     draft: Draft,
     configs: Vec<Resolved>,
     project_name: String,
     root: PathBuf,
     limit: u16,
+    mock_reply_timeout_seconds: Option<std::num::NonZeroU32>,
     check: Option<String>,
 }
 struct Service {
+    codex_accounts: Vec<Account>,
+    provider_clis: Installations,
     codex_cli: Option<PathBuf>,
     idle_warning_seconds: u32,
+    sounds: crate::sounds::Sounds,
     pool: Pool,
     workspaces: crate::workspace::Pool,
     exiting: bool,
@@ -140,8 +247,11 @@ impl Service {
     fn open(paths: Paths) -> Result<Self> {
         let (engine, recovered) = Engine::recover(&paths, now())?;
         let mut service = Self {
+            codex_accounts: vec![],
+            provider_clis: Default::default(),
             codex_cli: None,
             idle_warning_seconds: IDLE_WARNING_SECONDS,
+            sounds: Default::default(),
             pool: Pool::default(),
             workspaces: Default::default(),
             exiting: false,
@@ -180,8 +290,20 @@ impl Service {
             .as_ref()
             .and_then(|s| s.idle_warning_seconds)
             .map_or(IDLE_WARNING_SECONDS, |v| v.get());
+        self.sounds = settings
+            .as_ref()
+            .map(|s| s.sounds.clone())
+            .unwrap_or_default();
         self.selection = settings.as_ref().map(|s| s.coordinator.path.clone());
         self.repository = settings.as_ref().and_then(|s| s.coordinator.url.clone());
+        self.codex_accounts = settings
+            .as_ref()
+            .map(|s| s.codex_accounts.clone())
+            .unwrap_or_default();
+        self.provider_clis = settings
+            .as_ref()
+            .map(|s| s.provider_clis.clone())
+            .unwrap_or_default();
         self.codex_cli = settings.and_then(|s| s.codex_cli);
     }
     /// Errors never change a task. Its journal entry remains until a retry works.
@@ -236,13 +358,36 @@ impl Service {
         })
     }
     fn cli(&self) -> Result<Binary> {
-        let path = Settings::codex(&self.paths)?
+        let (_, settings) = Settings::load(&self.paths)?.context("Select a coordinator first")?;
+        ensure!(
+            settings.codex_accounts == self.codex_accounts,
+            "Codex accounts changed. Reload Settings."
+        );
+        let path = settings
+            .codex_cli
             .context("Set up Codex CLI in Settings before using this agent.")?;
         ensure!(
             self.codex_cli.as_ref() == Some(&path),
             "Codex configuration changed. Reload Settings."
         );
         Binary::resolve(&path)
+    }
+    fn current_coordinator(&self) -> Result<Coordinator> {
+        let fresh = Coordinator::selected(&self.paths)?.context("Coordinator missing")?;
+        ensure!(
+            self.warning.is_none() && self.coordinator.as_ref() == Some(&fresh),
+            "Coordinator changed. Reload it first."
+        );
+        Ok(fresh)
+    }
+    fn offer(&self, worker: Id, agent: &str) -> Result<crate::handoff::Offer> {
+        let task = self.engine.state.worker(worker)?.task;
+        ensure!(
+            !self.workspaces.working(task, worker),
+            "The earlier agent is still writing. Try again in a moment"
+        );
+        let fresh = self.current_coordinator()?;
+        crate::handoff::offer(&self.paths, &self.engine.state, &fresh, worker, agent)
     }
     fn preflight(&self, draft: &Draft) -> Result<Report> {
         ensure!(
@@ -259,6 +404,7 @@ impl Service {
             c,
             draft,
             Coordinator::selected(&self.paths),
+            &self.provider_clis,
             || self.cli(),
         )
     }
@@ -266,8 +412,11 @@ impl Service {
         let at = now();
         let mut out = Response::default();
         let mut expected = None;
-        let mut binary = None;
+        let mut pins = Pins::default();
         let mut repository = None;
+        let mut switching = None;
+        let mut reviewed_roles = None;
+        let mut answers = vec![];
         let action = if let Action::LaunchReviewed(id) = action {
             ensure!(
                 self.generation == id,
@@ -282,24 +431,48 @@ impl Service {
                 project.root == review.root
                     && project.name == review.project_name
                     && project.limit() == review.limit
+                    && project.mock_reply_timeout_seconds == review.mock_reply_timeout_seconds
                     && project.check == review.check,
                 "Project changed. Review the task again."
             );
-            if let Some(reviewed) = &review.binary {
+            if let Some(reviewed) = &review.pins.codex {
                 ensure!(
                     self.cli()? == *reviewed,
                     "Codex executable changed. Review again."
                 );
+                for config in review.configs.iter().filter(|c| c.adapter == CODEX) {
+                    accounts::find(&self.codex_accounts, config.account.as_deref())?;
+                }
             }
-            binary = review.binary;
+            if !review.pins.providers.is_empty() {
+                let (_, settings) =
+                    Settings::load(&self.paths)?.context("Select a coordinator first")?;
+                for (provider, reviewed) in &review.pins.providers {
+                    let now = settings.provider_clis.get(provider);
+                    ensure!(
+                        now.is_some_and(|i| provider.pin(i).is_ok_and(|p| p == *reviewed)),
+                        "{} changed. Review again.",
+                        provider.label()
+                    );
+                }
+            }
+            switching = review.switch;
+            reviewed_roles = Some(review.roles);
+            answers = review.answers;
+            pins = review.pins;
             expected = Some(review.configs);
             repository = review.repository;
             Action::Launch(review.draft)
+        } else if let Action::ReviewAccount { worker, account } = action {
+            self.review = None;
+            switching = Some(worker);
+            Action::Preview(self.engine.state.switch_draft(worker, account)?)
         } else if let Action::ReadOnly(draft) = action {
             ensure!(draft.mode.read_only(), "Choose Ask or Plan");
             self.review = None;
             let report = self.preflight(&draft)?;
-            if report.failure().is_some() || report.uses(CODEX) {
+            let open = report.questions.iter().any(|q| q.answer.is_none());
+            if report.failure().is_some() || report.external() || open {
                 Action::Preview(draft)
             } else {
                 Action::Launch(draft)
@@ -318,6 +491,144 @@ impl Service {
                     "Task not found"
                 );
                 out.timeline = Some(crate::timeline::build(&self.engine.journal.events, task));
+            }
+            Action::Memory(id) => {
+                let project = self.engine.state.project(id)?;
+                (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
+                return Ok(out);
+            }
+            Action::Remember(id, note) => {
+                let project = self.engine.state.project(id)?;
+                out.saved = Some(crate::memory::remember(&self.paths, project, note, at)?);
+                (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
+            }
+            Action::KeepNotes(id, days) => {
+                let project = self.engine.state.project(id)?;
+                crate::memory::keep(&self.paths, id, days)?;
+                (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
+            }
+            Action::ForgetExpired(id, notes) => {
+                let project = self.engine.state.project(id)?;
+                crate::memory::forget_expired(&self.paths, id, &notes, at)?;
+                (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
+            }
+            Action::Forget { project, note } => {
+                let project = self.engine.state.project(project)?;
+                crate::memory::forget(&self.paths, project.id, note)?;
+                (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
+            }
+            Action::OfferHandoff { worker, agent } => {
+                out.handoff = Some(Box::new(self.offer(worker, &agent)?));
+                return Ok(out);
+            }
+            Action::OfferRestart {
+                task,
+                worker,
+                correction,
+            } => {
+                let fresh = self.current_coordinator()?;
+                let found = self
+                    .engine
+                    .state
+                    .restart(&fresh, task, worker, &correction)?;
+                out.restart = Some(Box::new(found));
+                return Ok(out);
+            }
+            Action::OfferReturn {
+                task,
+                criterion,
+                correction,
+            } => {
+                let fresh = self.current_coordinator()?;
+                let state = &self.engine.state;
+                let found = state.return_work(&fresh, task, criterion, &correction)?;
+                out.returning = Some(Box::new(found));
+                return Ok(out);
+            }
+            Action::Return(shown) => {
+                let fresh = self.current_coordinator()?;
+                let found = self.engine.state.return_work(
+                    &fresh,
+                    shown.task,
+                    shown.criterion,
+                    &shown.correction,
+                )?;
+                ensure!(
+                    found == *shown,
+                    "The work or its settings changed. Review the return again."
+                );
+                self.engine.commit(&self.paths, |engine| {
+                    engine.return_for_correction(found, at)
+                })?;
+            }
+            Action::ReviewPlan(plan) => {
+                let fresh = self.current_coordinator()?;
+                let found = self.engine.state.review_plan(&fresh, plan)?;
+                out.replan = Some(Box::new(found));
+                return Ok(out);
+            }
+            Action::Replan(shown) => {
+                let fresh = self.current_coordinator()?;
+                let state = &self.engine.state;
+                let found = state.review_plan(&fresh, shown.plan.clone())?;
+                ensure!(
+                    found == *shown,
+                    "The work or its settings changed. Review the plan again."
+                );
+                self.engine
+                    .commit(&self.paths, |engine| engine.replan(found, at))?;
+            }
+            Action::ReviewUpdate(draft) => {
+                out.update = Some(Box::new(self.engine.state.review_update(draft)?));
+                return Ok(out);
+            }
+            Action::SendUpdate(shown) => {
+                let found = self.engine.state.review_update(shown.draft.clone())?;
+                ensure!(
+                    found == *shown,
+                    "A file or worker changed. Review the update again."
+                );
+                self.engine
+                    .commit(&self.paths, |engine| engine.send_update(found, at))?;
+            }
+            Action::ViewChanges(task) => {
+                let found = crate::kill::changes(&self.paths, &self.engine.state, task)?;
+                out.changes = Some(Box::new(found));
+                return Ok(out);
+            }
+            Action::DiscardChanges(shown) => {
+                let found = crate::kill::changes(&self.paths, &self.engine.state, shown.task)?;
+                ensure!(
+                    found == *shown,
+                    "The files changed. View the changes again."
+                );
+                self.engine
+                    .commit(&self.paths, |engine| engine.discard(found, at))?;
+            }
+            Action::Restart(shown) => {
+                let fresh = self.current_coordinator()?;
+                let found = self.engine.state.restart(
+                    &fresh,
+                    shown.task,
+                    shown.worker,
+                    &shown.correction,
+                )?;
+                ensure!(
+                    found == *shown,
+                    "The work or its settings changed. Review the restart again."
+                );
+                self.engine
+                    .commit(&self.paths, |engine| engine.restart_killed(found, at))?;
+            }
+            Action::HandOff(offer) => {
+                let agent = offer.assignment.agent.as_deref().unwrap_or_default();
+                let found = self.offer(offer.worker, agent)?;
+                ensure!(
+                    found == *offer,
+                    "The work or its settings changed. Review the handoff again."
+                );
+                self.engine
+                    .commit(&self.paths, |engine| engine.hand_off(found, at))?;
             }
             Action::ExitIfIdle => {
                 ensure!(
@@ -338,6 +649,10 @@ impl Service {
                 self.warning = None;
                 self.generation += 1;
             }
+            Action::ConfigureProvider(provider, install) => {
+                Settings::configure_provider(&self.paths, provider, install)?;
+                self.reload();
+            }
             Action::ConfigureCodex(path) => {
                 if let Some(path) = &path {
                     Binary::resolve(path)?;
@@ -356,6 +671,41 @@ impl Service {
                 Settings::configure_codex(&self.paths, path)?;
                 self.reload();
             }
+            Action::AddAccount(account) => {
+                accounts::update(&self.paths, Some(account), None)?;
+                self.reload();
+            }
+            Action::RemoveAccount(id) => {
+                let state = &self.engine.state;
+                ensure!(
+                    !state
+                        .workers
+                        .values()
+                        .any(|w| !w.status().terminal() && w.config.account.as_ref() == Some(&id)),
+                    "Finish, switch or cancel workers using this account first"
+                );
+                ensure!(
+                    !state
+                        .projects
+                        .values()
+                        .any(|p| p.account.as_ref() == Some(&id)
+                            || p.overrides
+                                .values()
+                                .chain(p.local.values().map(|r| &r.settings))
+                                .any(|w| w.account.as_ref() == Some(&id))),
+                    "Change project and worker defaults using this account first"
+                );
+                accounts::update(&self.paths, None, Some(&id))?;
+                self.reload();
+            }
+            Action::SetSounds(sounds) => {
+                ensure!(sounds.volume <= 100, "Choose a volume from 0 to 100");
+                let (file, mut settings) =
+                    Settings::load(&self.paths)?.context("Select a coordinator first")?;
+                settings.sounds = sounds;
+                settings.save(&self.paths, file)?;
+                self.sounds = settings.sounds;
+            }
             Action::Reload => self.reload(),
             Action::DiscardReview(id) => {
                 if self.generation == id {
@@ -366,24 +716,65 @@ impl Service {
                 self.review = None;
                 let report = self.preflight(&draft)?;
                 out.error = report.failure();
+                let local = report.preview_only();
+                let answers = if draft.remember {
+                    crate::interview::decisions(&report.questions, &report.memory)
+                } else {
+                    vec![]
+                };
+                out.questions = report.questions;
+                out.suggestions = report.suggestions;
+                out.memory = report.memory;
                 out.checks = report.checks;
                 if out.error.is_some() {
                     return Ok(out);
                 }
-                let (configs, binary) = (report.configs, report.binary);
+                if local {
+                    ensure!(
+                        switching.is_none(),
+                        "Switching an account requires a supported adapter"
+                    );
+                    out.preview_only = true;
+                    out.preview = Some(report.configs);
+                    return Ok(out);
+                }
+                let (configs, pins) = (report.configs, report.pins);
                 let repository = report.repository;
                 let project = self.engine.state.project(draft.project)?;
+                let roles = if draft.mode == RunMode::Plan && !pins.is_empty() {
+                    project.enabled_roles(
+                        self.coordinator
+                            .as_ref()
+                            .context("Select a coordinator first")?,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if let Some(id) = switching {
+                    self.engine
+                        .state
+                        .check_switch(id, &configs, pins.codex.as_ref())?;
+                    let task = &self.engine.state.tasks[&self.engine.state.worker(id)?.task];
+                    ensure!(
+                        task.roles == roles,
+                        "Plan roles changed. Review a new task."
+                    );
+                }
                 self.generation += 1;
                 out.review_id = Some(self.generation);
                 out.preview = Some(configs.clone());
                 self.review = Some(Review {
-                    binary,
+                    answers,
+                    switch: switching,
+                    roles,
+                    pins,
                     repository,
                     draft,
                     configs,
                     project_name: project.name.clone(),
                     root: project.root.clone(),
                     limit: project.limit(),
+                    mock_reply_timeout_seconds: project.mock_reply_timeout_seconds,
                     check: project.check.clone(),
                 });
             }
@@ -419,6 +810,10 @@ impl Service {
                     self.history.remove(&project.id);
                 }
                 // Revalidate sources without silently adopting different settings.
+                let removed = match &command {
+                    Action::Remove(id) => Some(*id),
+                    _ => None,
+                };
                 let current = || {
                     ensure!(
                         self.warning.is_none(),
@@ -452,17 +847,52 @@ impl Service {
                                 draft.repository = Some(found);
                             }
                             let fresh = current()?;
-                            let configs = engine.preview(&fresh, &draft)?;
+                            if draft.memory.is_none() {
+                                let project = engine.state.project(draft.project)?;
+                                let notes = crate::memory::recall(&self.paths, project, &draft, at)?;
+                                draft.memory = Some(crate::memory::section(&notes));
+                            }
+                            let configs =
+                                engine.resolve(&fresh, &draft, &pins.installations())?;
                             crate::preflight::check_attachments(&self.paths, &draft, &configs)?;
+                            if draft.mode==RunMode::Plan && !pins.is_empty() {
+                                ensure!(reviewed_roles.as_ref()==Some(&engine.state.project(draft.project)?.enabled_roles(&fresh)),
+                                    "Plan roles changed. Review the task again.");
+                            }
+                            if let Some(id)=switching {
+                                ensure!(expected.as_ref()==Some(&configs),"Worker settings or references changed. Review again.");
+                                engine.state.check_switch(id,&configs,pins.codex.as_ref())?;
+                                let old=engine.state.worker(id)?;
+                                out.saved=Some(old.task);
+                                let reason=if old.quota_blocked() {
+                                    "You reviewed another account after the previous account ran out of quota"
+                                } else {
+                                    "You reviewed another account before the queued work started"
+                                };
+                                engine.record(at,Change::AccountSwitched(id,configs[0].account.clone(),Reason::new(Author::User,reason)))?;
+                                return engine.schedule(at);
+                            }
                             out.saved = Some(engine.submit_checked(
                                 &fresh,
                                 draft,
                                 at,
                                 expected.as_deref(),
-                                binary,
+                                pins,
                             )?);
                         }
                         Action::Cancel(task) => engine.cancel(task, at)?,
+                        Action::Kill { task, worker } => engine.kill(task, worker, at)?,
+                        Action::Pause { task, worker } => engine.pause(task, worker, at)?,
+                        Action::Continue { task, worker } => {
+                            crate::workspace::check_paused(
+                                &engine.state,
+                                &self.paths,
+                                task,
+                                worker,
+                            )?;
+                            engine.unpause(task, worker, at)?
+                        }
+                        Action::KillReason { task, text } => engine.explain_kill(task, &text, at)?,
                         Action::CancelWorker { worker, session } => {
                             engine.cancel_worker(worker, session, at)?
                         }
@@ -474,7 +904,7 @@ impl Service {
                             task,
                             candidate,
                             approved,
-                        } => engine.decide_release(task, candidate, approved, at)?,
+                        } => engine.decide_release(&self.paths, task, candidate, approved, at)?,
                         Action::Retry(id) => engine.retry(id, at)?,
                         Action::Reassign(id, role) => {
                             engine.reassign(&current()?, id, &role, at)?
@@ -486,9 +916,33 @@ impl Service {
                     }
                     Ok(())
                 })?;
+                // The task is already saved, so a failure here must not hide it.
+                if let Some(task) = out.saved
+                    && let Err(err) = answers.into_iter().try_for_each(|note| {
+                        let project = self.engine.state.tasks[&task].project;
+                        let project = self.engine.state.project(project)?;
+                        let note = crate::memory::Note {
+                            task: Some(task),
+                            ..note
+                        };
+                        crate::memory::remember(&self.paths, project, note, at).map(|_| ())
+                    })
+                {
+                    out.error = Some(format!(
+                        "The task started, but its answers were not all saved: {err:#}"
+                    ));
+                }
+                if let Some(id) = removed
+                    && let Err(err) = crate::memory::remove(&self.paths, id)
+                {
+                    eprintln!("Cannot remove the notes of project {id}: {err:#}");
+                }
             }
         }
         out.view = Some(View {
+            sounds: self.sounds.clone(),
+            codex_accounts: self.codex_accounts.clone(),
+            provider_clis: self.provider_clis.clone(),
             codex_cli: self.codex_cli.clone(),
             state: self.engine.state.clone(),
             recovered: self.recovered.clone(),
@@ -507,12 +961,54 @@ fn timeout(stream: &UnixStream) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     Ok(())
 }
-fn exchange(mut stream: UnixStream, service: &mut Service) -> Result<()> {
+// Slow, incomplete requests and clients that stop reading must not block
+// adapter polling, deadlines or other clients. Only the service thread can
+// apply a command, in the order that complete requests arrive.
+const MAX_CLIENTS: usize = 8;
+const MAX_COMMAND: usize = 4 * 1024 * 1024;
+
+struct Incoming {
+    action: Action,
+    reply: mpsc::SyncSender<Response>,
+    client: thread::ThreadId,
+}
+
+fn exchange(mut stream: UnixStream, commands: mpsc::SyncSender<Incoming>) -> Result<()> {
     stream.set_nonblocking(false)?;
     timeout(&stream)?;
-    let (flavor, action): (String, Action) =
-        serde_json::from_reader(BufReader::new((&stream).take(4 * 1024 * 1024)))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "Incomplete command timed out");
+        stream.set_read_timeout(Some(left))?;
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        ensure!(bytes.len() + count < MAX_COMMAND, "Command exceeds 4 MiB");
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    let (flavor, action): (String, Action) = serde_json::from_slice(&bytes)?;
+    drop(bytes);
     ensure!(flavor == APP_ID, "Wrong application identity");
+    let (reply, result) = mpsc::sync_channel(1);
+    commands
+        .send(Incoming {
+            action,
+            reply,
+            client: thread::current().id(),
+        })
+        .map_err(|_| anyhow::anyhow!("Runtime stopped before handling request"))?;
+    let response = result.recv()?;
+    let mut writer = std::io::BufWriter::new(&mut stream);
+    serde_json::to_writer(&mut writer, &response)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn respond(service: &mut Service, action: Action) -> Response {
     let mut response = service.handle(action).unwrap_or_else(|err| Response {
         error: Some(format!("{err:#}")),
         ..Response::default()
@@ -528,10 +1024,7 @@ fn exchange(mut stream: UnixStream, service: &mut Service) -> Result<()> {
         .iter()
         .map(|(id, (_, error))| (*id, error.clone()))
         .collect();
-    let mut writer = std::io::BufWriter::new(&mut stream);
-    serde_json::to_writer(&mut writer, &response)?;
-    writer.flush()?;
-    Ok(())
+    response
 }
 struct Endpoint(PathBuf);
 impl Drop for Endpoint {
@@ -566,21 +1059,43 @@ pub fn serve(paths: Paths) -> Result<()> {
     listener.set_nonblocking(true)?;
     let mut contact = Instant::now();
     let mut last_tick = Instant::now();
+    let (commands, ready) = mpsc::sync_channel(MAX_CLIENTS);
+    let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
     loop {
+        clients.retain(|c| !c.is_finished());
         match listener.accept() {
             Ok((stream, _)) => {
                 contact = Instant::now();
-                if let Err(err) = exchange(stream, &mut service) {
-                    eprintln!("Client connection: {err:#}");
-                }
-                if service.exiting {
-                    break;
+                if clients.len() < MAX_CLIENTS {
+                    let tx = commands.clone();
+                    match thread::Builder::new()
+                        .name("mandoor-ipc".into())
+                        .spawn(move || {
+                            if let Err(err) = exchange(stream, tx) {
+                                eprintln!("Client connection: {err:#}");
+                            }
+                        }) {
+                        Ok(client) => clients.push(client),
+                        Err(err) => eprintln!("Cannot start client handler: {err}"),
+                    }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(30))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
+        }
+        if let Ok(incoming) = ready.recv_timeout(Duration::from_millis(25)) {
+            let response = respond(&mut service, incoming.action);
+            let _ = incoming.reply.send(response);
+            if service.exiting {
+                // The updater needs the final response before this process exits.
+                if let Some(client) = clients
+                    .into_iter()
+                    .find(|c| c.thread().id() == incoming.client)
+                {
+                    let _ = client.join();
+                }
+                break;
+            }
         }
         if last_tick.elapsed() >= Duration::from_millis(200) {
             last_tick = Instant::now();
@@ -591,6 +1106,9 @@ pub fn serve(paths: Paths) -> Result<()> {
                     let at = now();
                     service.pool.poll(engine, &service.paths, at)?;
                     service.workspaces.collect(engine, at)?;
+                    let pool = &service.workspaces;
+                    engine.confirm_kills(at, |task, id| pool.working(task, id))?;
+                    engine.confirm_pauses(at, |task, id| pool.working(task, id))?;
                     engine.tick(at)
                 })?;
                 service.pool.committed();
@@ -609,7 +1127,7 @@ pub fn send(paths: &Paths, action: &Action) -> Result<Response> {
     let mut conn = UnixStream::connect(paths.socket())?;
     timeout(&conn)?;
     let bytes = serde_json::to_vec(&(APP_ID, action))?;
-    ensure!(bytes.len() < 4 * 1024 * 1024, "Command exceeds 4 MiB");
+    ensure!(bytes.len() < MAX_COMMAND, "Command exceeds 4 MiB");
     conn.write_all(&bytes)?;
     conn.shutdown(std::net::Shutdown::Write)?;
     Ok(serde_json::from_reader(BufReader::new(conn))?)

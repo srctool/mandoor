@@ -174,7 +174,7 @@ pub fn commit(folder: &Path, file: &Path, task: Id) -> Result<()> {
 }
 
 /// UTC without a calendar dependency (proleptic Gregorian).
-fn timestamp(ms: u64) -> String {
+pub(crate) fn timestamp(ms: u64) -> String {
     let seconds = ms / 1000;
     let days = (seconds / 86400) as i64 + 719_468;
     let era = days / 146_097;
@@ -212,6 +212,8 @@ struct Header<'a> {
 struct Release<'a> {
     decision: &'a str,
     candidate: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combined_commit: Option<&'a str>,
     decided_at: String,
 }
 #[derive(Serialize)]
@@ -221,6 +223,10 @@ struct Member<'a> {
     agent: &'a str,
     model: &'a str,
     outcome: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_commit: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_verified: Option<bool>,
     finished_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_tokens: Option<u64>,
@@ -228,7 +234,8 @@ struct Member<'a> {
     output_tokens: Option<u64>,
 }
 
-/// Resolved instructions, references, replies, paths and provider sessions stay out.
+/// Export outcomes and timings only. A final result can echo the prompt,
+/// private context or arbitrary process output, even when it looks harmless.
 fn render(state: &State, task: &Task, timeline: &Timeline) -> Result<String> {
     let members = task
         .workers
@@ -239,7 +246,14 @@ fn render(state: &State, task: &Task, timeline: &Timeline) -> Result<String> {
         .into_iter()
         .find(|s| state.matches(task, *s))
         .context("Task has not finished")?;
-    let finished = members.iter().map(|w| w.progress.since).max().unwrap_or(0);
+    let finished = timeline.last_activity().unwrap_or(task.created);
+    let outcome_label = |w: &Worker| {
+        if w.workspace.as_ref().is_some_and(|ws| ws.blocked.is_some()) {
+            "Integration failed"
+        } else {
+            w.status().label()
+        }
+    };
     let header = Header {
         schema_version: 1,
         app: NAME,
@@ -252,6 +266,7 @@ fn render(state: &State, task: &Task, timeline: &Timeline) -> Result<String> {
         release: task.decision.as_ref().map(|d| Release {
             decision: if d.approved { "Approved" } else { "Rejected" },
             candidate: &d.candidate,
+            combined_commit: d.combined_commit.as_deref(),
             decided_at: timestamp(d.at),
         }),
         workers: members
@@ -261,28 +276,35 @@ fn render(state: &State, task: &Task, timeline: &Timeline) -> Result<String> {
                 role: &w.config.role,
                 agent: &w.config.agent,
                 model: &w.config.model,
-                outcome: w.status().label(),
-                finished_at: timestamp(w.progress.since),
+                outcome: outcome_label(w),
+                review_commit: w.review.as_ref().map(|r| r.commit.as_str()),
+                review_verified: w.review.as_ref().map(|_| w.done()),
+                finished_at: timestamp(
+                    timeline
+                        .bars
+                        .iter()
+                        .find(|b| b.worker == w.id)
+                        .and_then(|b| b.spans.last()?.to)
+                        .unwrap_or(w.progress.since),
+                ),
                 input_tokens: w.token_usage.as_ref().map(|t| t.input_tokens),
                 output_tokens: w.token_usage.as_ref().map(|t| t.output_tokens),
             })
             .collect(),
     };
     let mut text = format!(
-        "---\n{}\n---\n\n# {:?} #{} · {}\n\n## Prompt\n\n{}\n\n## Results\n",
+        "---\n{}\n---\n\n# {:?} #{} · {}\n\n## Outcomes\n\n",
         serde_saphyr::to_string(&header)?.trim_end(),
         task.mode,
         task.id,
-        task.project_name,
-        task.description.trim()
+        task.project_name
     );
     for w in members {
         text.push_str(&format!(
-            "\n### {} #{} · {}\n\n{}\n",
+            "- {} #{} · {}\n",
             w.config.name,
             w.id,
-            w.status().label(),
-            w.progress.message.trim()
+            outcome_label(w)
         ));
     }
     text.push_str(&format!(
@@ -295,10 +317,9 @@ fn render(state: &State, task: &Task, timeline: &Timeline) -> Result<String> {
         // Worker messages and problem details can hold program output and local
         // paths, so they stay in the journal. Other reasons are Mandoor's own
         // and end before anything that they quote.
-        let own = entry
-            .reason
-            .as_ref()
-            .filter(|r| r.source != Author::Worker && entry.kind != Kind::Problem);
+        let own = entry.reason.as_ref().filter(|r| {
+            matches!(r.source, Author::Rule | Author::User) && entry.kind != Kind::Problem
+        });
         if let Some(reason) = own {
             let own = reason.text.split(". ").next().unwrap_or_default();
             text.push_str(&format!(" · {}", own.replace('\n', " ")));

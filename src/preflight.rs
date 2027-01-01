@@ -5,6 +5,7 @@ use crate::{
     config::*,
     engine::*,
     paths::Paths,
+    providers::{self, Installations, Pins, Provider},
     worktree::{self, Repository},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// The desktop replaces this unverified result after running the local check.
 pub const SIGN_IN: &str = "Codex sign-in";
+/// A decision that the user marked as required is still open.
+pub const NEED_INPUT: &str = "Need input";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
@@ -42,8 +45,11 @@ pub struct Check {
 pub(crate) struct Report {
     pub checks: Vec<Check>,
     pub configs: Vec<Resolved>,
-    pub binary: Option<Binary>,
+    pub pins: Pins,
     pub repository: Option<Repository>,
+    pub memory: Vec<crate::memory::Recalled>,
+    pub questions: Vec<crate::interview::Question>,
+    pub suggestions: Vec<crate::suggest::Suggestion>,
 }
 impl Report {
     fn add(&mut self, name: impl Into<String>, outcome: Outcome, reason: impl Into<String>) {
@@ -70,6 +76,15 @@ impl Report {
             }
         }
     }
+    pub fn preview_only(&self) -> bool {
+        self.configs
+            .iter()
+            .any(|c| Provider::from_adapter(&c.adapter).is_some() && !providers::runs(&c.adapter))
+    }
+    /// A prompt would leave Mandoor.
+    pub fn external(&self) -> bool {
+        self.configs.iter().any(|c| c.adapter != MOCK)
+    }
     pub fn uses(&self, adapter: &str) -> bool {
         self.configs.iter().any(|r| r.adapter == adapter)
     }
@@ -91,11 +106,18 @@ pub(crate) fn run(
     coordinator: &Coordinator,
     draft: &Draft,
     on_disk: Result<Option<Coordinator>>,
+    installations: &Installations,
     cli: impl FnOnce() -> Result<Binary>,
 ) -> Result<Report> {
     draft.validate()?;
     let project = state.project(draft.project)?;
     let mut report = Report::default();
+    if let Some(source) = draft.work.iter().find_map(|w| w.proposed) {
+        report.check(format!("Plan #{}", source.plan), crate::proposal::sources(state, draft), |items| {
+            let count = items.iter().flatten().count();
+            format!("{count} of {} assignments match the plan. Added or edited work is attributed to you.", items.len())
+        });
+    }
     report.check(
         "Project folder",
         std::fs::read_dir(&project.root).with_context(|| {
@@ -117,11 +139,90 @@ pub(crate) fn run(
         }),
         |_| coordinator.name.clone(),
     );
+    report.suggestions = crate::suggest::suggest(project, coordinator, &draft.work);
+    let recalled = match &draft.memory {
+        Some(_) => Ok(vec![]),
+        None => crate::memory::recall(paths, project, draft, crate::runtime::now()),
+    };
+    match recalled {
+        Ok(notes) => {
+            let used: Vec<_> = notes.iter().filter(|n| n.used).collect();
+            let stale = used.iter().filter(|n| !n.stale.is_empty()).count();
+            if !used.is_empty() {
+                let (outcome, warning) = match stale {
+                    0 => (Outcome::Passed, String::new()),
+                    n => (
+                        Outcome::Warning,
+                        format!(". {n} of them link to files that changed since then"),
+                    ),
+                };
+                let reason = format!("{} saved note(s) join the prompt{warning}", used.len());
+                report.add("Project memory", outcome, reason);
+            }
+            report.memory = notes;
+        }
+        Err(err) => report.add("Project memory", Outcome::Failed, format!("{err:#}")),
+    }
+    let memory = match &draft.memory {
+        Some(text) => text.clone(),
+        None => crate::memory::section(&report.memory),
+    };
+    // A running task keeps its brief. Ask needs no decisions.
+    if draft.mode != RunMode::Ask && draft.memory.is_none() {
+        report.questions = crate::interview::questions(&draft.description, &report.memory);
+        let open: Vec<_> = report
+            .questions
+            .iter()
+            .filter(|q| q.answer.is_none())
+            .collect();
+        // A plan may still weigh the options.
+        let needed = open
+            .iter()
+            .find(|q| draft.mode == RunMode::Task && draft.required.contains(&q.text));
+        match open.len() {
+            _ if report.questions.is_empty() => {}
+            _ if let Some(q) = needed => report.add(
+                NEED_INPUT,
+                Outcome::Failed,
+                format!("{} Answer it, or mark it as optional", q.text),
+            ),
+            0 => report.add(
+                "Open questions",
+                Outcome::Passed,
+                "Every question has an answer",
+            ),
+            n => report.add(
+                "Open questions",
+                Outcome::Warning,
+                format!("{n} still open in this brief. Answer them or start anyway"),
+            ),
+        }
+        if draft.remember {
+            let notes = crate::interview::decisions(&report.questions, &report.memory);
+            report.check(
+                "Save answers",
+                notes
+                    .iter()
+                    .try_for_each(|n| crate::memory::check(&n.text, &n.why)),
+                |_| format!("{} answer(s) become project notes at launch", notes.len()),
+            );
+        }
+    }
+    if !draft.criteria.is_empty() {
+        report.check("Results", draft.ready(), |_| {
+            format!(
+                "{} result(s) with an owner and a check",
+                draft.criteria.len()
+            )
+        });
+    }
     for (i, job) in draft.work.iter().enumerate() {
         let label = format!("Worker {} · {}", i + 1, job.assignment.role);
         let Some(config) = report.check(
             label.clone(),
-            project.resolve(coordinator, &job.assignment),
+            project
+                .resolve(coordinator, &job.assignment)
+                .map(|r| r.with_local_model(installations)),
             |r| {
                 format!(
                     "{} / {}. Instructions and references resolved",
@@ -131,12 +232,43 @@ pub(crate) fn run(
         ) else {
             continue;
         };
-        let config = draft.mode.restrict(config);
+        let mut config = draft.mode.restrict(config);
+        config.context.push_str(&memory);
+        config.context.push_str(&draft.criteria_for(i));
+        if let Some(provider) = Provider::from_adapter(&config.adapter)
+            && !providers::runs(&config.adapter)
+        {
+            let result = if !draft.mode.read_only()
+                || config.writes != Policy::Deny
+                || job.scenario != Scenario::Complete
+            {
+                Err(anyhow::anyhow!(
+                    "{} supports local Ask and Plan previews only. Execution is disabled.",
+                    provider.label()
+                ))
+            } else {
+                provider.preview(installations.get(&provider), &config.model)
+            };
+            match result {
+                Ok(message) => report.add(
+                    format!("{label} · Local preview"),
+                    Outcome::Unverified,
+                    message,
+                ),
+                Err(err) => report.add(
+                    format!("{label} · Local preview"),
+                    Outcome::Failed,
+                    err.to_string(),
+                ),
+            }
+            report.configs.push(config);
+            continue;
+        }
         report.check(
             format!("{label} · Permissions"),
             verify(&config, draft.mode, job.scenario),
             |_| {
-                let simulated = if job.scenario == Scenario::Edit {
+                let simulated = if job.scenario.edits() {
                     "Writes in its own worktree"
                 } else if config.adapter == MOCK {
                     "Simulated writes"
@@ -148,6 +280,14 @@ pub(crate) fn run(
         );
         report.configs.push(config);
     }
+    if let Some(seconds) = project.mock_reply_timeout_seconds
+        && report.configs.iter().any(|config| config.adapter == MOCK)
+    {
+        report.add(
+            "Simulation reply timeout", Outcome::Warning,
+            format!("After {seconds} seconds without a reply, the waiting simulation fails. No action is approved."),
+        );
+    }
     if !draft.attachments.is_empty() {
         report.check(
             "Attachments",
@@ -158,11 +298,7 @@ pub(crate) fn run(
             },
         );
     }
-    let edits = draft
-        .work
-        .iter()
-        .filter(|w| w.scenario == Scenario::Edit)
-        .count();
+    let edits = draft.work.iter().filter(|w| w.scenario.edits()).count();
     if edits > 0 {
         report.repository = report.check("Worktrees", worktree::survey(&project.root), |r| {
             format!(
@@ -218,8 +354,8 @@ pub(crate) fn run(
         let mut shared = vec![];
         for (i, a) in draft.work.iter().enumerate() {
             for (j, b) in draft.work.iter().enumerate().skip(i + 1) {
-                if a.scenario == Scenario::Edit
-                    && b.scenario == Scenario::Edit
+                if a.scenario.edits()
+                    && b.scenario.edits()
                     && !upstream(&order, i).contains(&j)
                     && !upstream(&order, j).contains(&i)
                     && worktree::overlap(&a.scope, &b.scope)
@@ -265,8 +401,30 @@ pub(crate) fn run(
             format!("{writers} worker(s) could edit the same folder. Isolation is unavailable."),
         );
     }
+    if report.preview_only() && report.uses(CODEX) {
+        report.add(
+            "Mixed providers",
+            Outcome::Failed,
+            "Keep preview-only agents separate from live Codex requests",
+        );
+    }
     if report.uses(CODEX) {
-        report.binary = report.check("Codex CLI", cli(), |_| "Executable found".into());
+        report.pins.codex = report.check("Codex CLI", cli(), |_| "Executable found".into());
+        if let Some((_, settings)) = Settings::load(paths)? {
+            for (index, config) in report
+                .configs
+                .clone()
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.adapter == CODEX)
+            {
+                report.check(
+                    format!("Worker {} · Codex account", index + 1),
+                    crate::accounts::find(&settings.codex_accounts, config.account.as_deref()),
+                    |a| a.map_or_else(|| "CLI default".into(), |a| a.label.clone()),
+                );
+            }
+        }
         report.add(
             SIGN_IN,
             Outcome::Unverified,
@@ -277,6 +435,21 @@ pub(crate) fn run(
             Outcome::Unverified,
             "The provider checks these on submission",
         );
+    }
+    for provider in Provider::ALL {
+        if !providers::runs(provider.id()) || !report.uses(provider.id()) {
+            continue;
+        }
+        let pinned = installations
+            .get(&provider)
+            .with_context(|| format!("Set up {} in Settings", provider.label()))
+            .and_then(|install| provider.pin(install));
+        if let Some(pinned) = report.check(format!("{} CLI", provider.label()), pinned, |_| {
+            "Executable found. Options and sign-in are checked again before the prompt is sent"
+                .into()
+        }) {
+            report.pins.providers.insert(provider, pinned);
+        }
     }
     let (used, queued) = state.usage(project.id);
     let free = (project.limit() as usize)
@@ -304,7 +477,11 @@ pub(crate) fn run(
         report.check(
             "Independent review",
             draft.independent_review(&report.configs),
-            |_| "A separate read-only worker waits for every author".into(),
+            |_| if draft.edits() {
+                "A separate read-only worker waits for every author. Git will verify the combined commit at the start and end of each final check.".into()
+            } else {
+                "A separate read-only worker waits for every author".into()
+            },
         );
     }
     let start = first.min(free);
@@ -341,12 +518,20 @@ pub(crate) fn check_attachments(paths: &Paths, draft: &Draft, configs: &[Resolve
 
 /// Adapter rules shared by the report and the final launch validation.
 pub(crate) fn verify(config: &Resolved, mode: RunMode, scenario: Scenario) -> Result<()> {
+    if let Some(provider) = Provider::from_adapter(&config.adapter) {
+        if providers::runs(&config.adapter) {
+            return provider.validate_run(config, mode, scenario);
+        }
+        anyhow::bail!(
+            "{} can only preview Ask and Plan locally. Execution is disabled.",
+            provider.label()
+        );
+    }
     crate::mock::capabilities(&config.adapter).verify_policy(config.writes)?;
     match config.adapter.as_str() {
         MOCK => {
             ensure!(
-                scenario != Scenario::Edit
-                    || (mode == RunMode::Task && config.writes == Policy::Allow),
+                !scenario.edits() || (mode == RunMode::Task && config.writes == Policy::Allow),
                 "File edits need a Task worker with writes allowed"
             );
             Ok(())

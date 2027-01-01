@@ -62,6 +62,18 @@ pub(super) fn effective(r: &Resolved, cx: &Ctx) -> Div {
     };
     let mut panel = panel(cx)
         .child(heading(format!("{}  ·  {}", r.name, r.role)))
+        .when(!r.parents.is_empty(), |d| {
+            d.child(hint(
+                format!("Specialization   {} → {}", r.parents.join(" → "), r.name),
+                cx,
+            ))
+        })
+        .when(!r.platforms.is_empty(), |d| {
+            d.child(hint(
+                format!("Target platforms   {}", r.platforms.join(" · ")),
+                cx,
+            ))
+        })
         .child(format!(
             "Agent  {} ({})   ·   Model  {} ({})",
             r.agent,
@@ -74,6 +86,7 @@ pub(super) fn effective(r: &Resolved, cx: &Ctx) -> Div {
             r.writes.label(),
             r.sources.writes.label()
         ));
+    let local = mandoor::providers::Provider::from_adapter(&r.adapter);
     if r.adapter == MOCK {
         panel = panel
             .child(hint(
@@ -88,13 +101,23 @@ pub(super) fn effective(r: &Resolved, cx: &Ctx) -> Div {
                 cx,
             ))
             .child(hint(format!("Supported   {}", features(true)), cx));
+    } else if let Some(provider) = local {
+        panel = panel.child(hint(
+            format!(
+                "{} · Ask and Plan context preview only. Execution is disabled.",
+                provider.label()
+            ),
+            cx,
+        ));
     } else {
         panel = panel.child(div().text_color(cx.theme().danger).child(format!(
             "Adapter {} is unavailable. Launch blocked.",
             r.adapter
         )));
     }
-    if let Err(e) = caps.verify_policy(r.writes) {
+    if local.is_none()
+        && let Err(e) = caps.verify_policy(r.writes)
+    {
         panel = panel.child(div().text_color(cx.theme().danger).child(e.to_string()));
     }
     panel
@@ -128,6 +151,10 @@ impl Ui {
                                 format!("{slots}/{} slots  ·  {queued} queued", p.limit()),
                                 cx,
                             ))
+                            .child(button(format!("memory-{}", p.id), "Memory", false, cx, {
+                                let id = p.id;
+                                move |ui, _| ui.open_memory(id, None)
+                            }))
                             .child(goto("Edit", Page::Project(p.id), cx)),
                     )
                     .child(hint(p.root.display().to_string(), cx))
@@ -158,6 +185,10 @@ impl Ui {
             .transpose()
             .context("Max Workers must be a positive integer")?;
         ensure!(p.limit() > 0, "Max Workers must be positive");
+        p.mock_reply_timeout_seconds = optional(self.val("mock-timeout", cx))
+            .map(|s| s.parse())
+            .transpose()
+            .context("Enter a positive number of seconds or leave the simulation timeout blank")?;
         p.agent = optional(self.val("agent", cx));
         p.model = optional(self.val("model", cx));
         p.history = optional(self.val("history", cx)).map(Into::into);
@@ -167,6 +198,11 @@ impl Ui {
     }
     pub(super) fn start_role(&mut self, id: String, settings: WorkerSettings) {
         self.remove_role = None;
+        let local = id.strip_prefix("local:");
+        self.role_special = local
+            .and_then(|key| self.edit.local.get(key))
+            .map(|role| role.special.clone())
+            .unwrap_or_default();
         self.role = Some(id);
         self.role_draft = settings;
         self.pickers.remove(&ChoiceField::WorkerFiles);
@@ -191,7 +227,31 @@ impl Ui {
         if let Some(key) = id.strip_prefix("local:") {
             let name = self.val("role-name", cx);
             ensure!(!name.is_empty(), "Enter a role name");
-            p.local.insert(key.into(), LocalRole { name, settings });
+            let special = Specialization {
+                parent: optional(self.val("role-parent", cx)),
+                files: self
+                    .val("role-files", cx)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Into::into)
+                    .collect(),
+            };
+            p.local.insert(
+                key.into(),
+                LocalRole {
+                    name,
+                    special,
+                    settings,
+                },
+            );
+            p.lineage(
+                self.view
+                    .coordinator
+                    .as_ref()
+                    .unwrap_or(&Coordinator::default()),
+                &id,
+            )?;
         } else {
             p.overrides.insert(id.clone(), settings);
         }
@@ -222,7 +282,33 @@ impl Ui {
             ));
         }
         if local {
-            form = form.child(self.field("role-name", "Name", &name, false, window, cx));
+            let special = self.role_special.clone();
+            let files: Vec<_> = special
+                .files
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect();
+            form = form
+                .child(self.field("role-name", "Name", &name, false, window, cx))
+                .child(
+                    row()
+                        .child(self.field(
+                            "role-parent",
+                            "Specializes worker ID · blank keeps it standalone",
+                            special.parent.as_deref().unwrap_or_default(),
+                            false,
+                            window,
+                            cx,
+                        ))
+                        .child(self.field(
+                            "role-files",
+                            "Suggest it for folders with (e.g. project.godot)",
+                            &files.join(", "),
+                            false,
+                            window,
+                            cx,
+                        )),
+                );
         }
         form = form
             .child(self.field(
@@ -244,14 +330,16 @@ impl Ui {
                         window,
                         cx,
                     ))
-                    .child(self.field(
-                        "role-model",
-                        "Model · blank inherits project",
+                    .child(self.model_field(
+                        models::Slot::Worker,
                         draft.model.as_deref().unwrap_or_default(),
-                        false,
                         window,
                         cx,
                     )),
+            )
+            .when_some(
+                self.account_choices(super::accounts::Target::Role, cx),
+                |d, choices| d.child(choices),
             )
             .child(policy(draft.writes, true, cx))
             .child(
@@ -287,7 +375,7 @@ impl Ui {
         });
         form = form.child(heading("Effective configuration"));
         match preview {
-            Ok(r) => form.child(effective(&r, cx)),
+            Ok(r) => form.child(effective(&r.with_local_model(&self.view.provider_clis), cx)),
             Err(err) => form.child(hint(format!("Preview unavailable: {err:#}"), cx)),
         }
     }
@@ -330,18 +418,22 @@ impl Ui {
                         window,
                         cx,
                     ))
-                    .child(self.field(
-                        "model",
-                        "Default model (optional)",
-                        p.model.as_deref().unwrap_or_default(),
-                        false,
-                        window,
-                        cx,
-                    )),
+                    .child(self.model_field(models::Slot::Project, p.model.as_deref().unwrap_or_default(), window,cx)),
             )
+            .when_some(self.account_choices(super::accounts::Target::Project,cx), |d,choices|d.child(choices))
             .child(self.field("context", "Project context", &p.context, true, window, cx))
             .child(self.picker(ChoiceField::SharedFiles, window, cx))
+            .child(self.picker(ChoiceField::Platforms, window, cx))
             .child(policy(p.writes, false, cx))
+            .child(self.field(
+                "mock-timeout",
+                "Simulation reply timeout · seconds, blank waits indefinitely",
+                &p.mock_reply_timeout_seconds.map(|n| n.to_string()).unwrap_or_default(),
+                false,
+                window,
+                cx,
+            ))
+            .child(hint("Applies to new mock tasks. An unanswered request fails only that worker and never grants approval.", cx))
             .child(self.field(
                 "check",
                 "Check after each merge (optional, such as cargo test)",
@@ -363,7 +455,7 @@ impl Ui {
                 cx,
             ))
             .child(hint(
-                "Saves the project name, prompt, workers, outcome, final results and timeline of tasks started after you save this setting. Instructions, references and replies are left out. Use a folder outside your projects and the coordinator. Mandoor never uploads it.",
+                "Saves the project name, workers, outcomes, times and timeline for new tasks. Prompts, replies and worker messages stay local. Use a folder outside your projects and the coordinator. Mandoor never uploads it.",
                 cx,
             ))
             .when(!self.val("history", cx).is_empty(), |form| {
@@ -462,7 +554,18 @@ impl Ui {
                 } else {
                     "default"
                 });
-            let info = format!("{source} · {agent} / {model}");
+            let broader = p.lineage(&c, &id).unwrap_or_default();
+            let broader: Vec<_> = broader
+                .iter()
+                .filter(|other| **other != id)
+                .filter_map(|id| p.role(&c, id).ok())
+                .map(|(r, _)| r.name)
+                .collect();
+            let info = if broader.is_empty() {
+                format!("{source} · {agent} / {model}")
+            } else {
+                format!("{} → · {source} · {agent} / {model}", broader.join(" → "))
+            };
             let accessible = format!("{} · {id}", role.name);
             let mut line = row()
                 .flex_wrap()
@@ -503,9 +606,19 @@ impl Ui {
                 cx,
                 move |ui, _| ui.start_role(key.clone(), settings.clone()),
             ));
-            let mut copy = w;
-            copy.disabled = false;
-            copy.instructions = format!("{}\n{}", role.instructions, copy.instructions);
+            let parent = id.clone();
+            line = line.child(button(
+                format!("specialize-{id}"),
+                "Add specialization",
+                false,
+                cx,
+                move |ui, _| {
+                    ui.start_role(String::new(), WorkerSettings::default());
+                    ui.role_special.parent = Some(parent.clone());
+                },
+            ));
+            // An independent copy keeps what the original inherited so far.
+            let copy = p.flattened(&c, &id).unwrap_or(w);
             line = line.child(button(
                 format!("copy-{id}"),
                 "Duplicate",
@@ -552,8 +665,23 @@ impl Ui {
                 } else {
                     active.join(", ")
                 };
+                let children: Vec<_> = p
+                    .descendants(&c, &id)
+                    .iter()
+                    .filter_map(|id| p.role(&c, id).ok())
+                    .map(|(r, _)| r.name)
+                    .collect();
                 form=form.child(panel(cx)
                     .child(heading(format!("Remove {key} from this project?")))
+                    .when(!children.is_empty(), |d| {
+                        d.child(
+                            hint(
+                                format!("These workers build on it and cannot start until you give them another broader worker · {}", children.join(", ")),
+                                cx,
+                            )
+                            .text_color(cx.theme().warning),
+                        )
+                    })
                     .child(format!("{default_count} default assignments will be removed. Sessions keeping their original settings · {active}"))
                     .child(row().child(button("keep-role","Keep worker",false,cx,|ui,_|ui.remove_role=None))
                         .child(button("remove-role","Remove from draft",true,cx,move |ui,_|{
@@ -577,8 +705,8 @@ impl Ui {
             ));
         if p.id != 0 {
             actions=actions.child(pad()).child(button("remove","Unregister project",false,cx,move|ui,_|{
-            if ui.error.as_deref()==Some("Click Unregister project again to remove its settings. Files stay on disk."){ui.send(Cmd::Remove(p.id))}
-            else{ui.error=Some("Click Unregister project again to remove its settings. Files stay on disk.".into())}
+            if ui.error.as_deref()==Some("Click Unregister project again to remove its settings and Project Memory. Files stay on disk."){ui.send(Cmd::Remove(p.id))}
+            else{ui.error=Some("Click Unregister project again to remove its settings and Project Memory. Files stay on disk.".into())}
         }));
         }
         form.child(actions)

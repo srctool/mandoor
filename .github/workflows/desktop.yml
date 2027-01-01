@@ -81,3 +81,5 @@ jobs:
             $child = Start-Process -FilePath "target/packages/$name.exe" -ArgumentList '--smoke' -Wait -PassThru
             if ($child.ExitCode -ne 0) { throw "$name failed to open" }
           }
+      - name: Verify simultaneous package isolation
+        run: cargo test --locked --test packages -- --ignored

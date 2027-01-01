@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Field {
     Defaults,
+    Platforms,
     Roles,
     SharedFiles,
     WorkerFiles,
@@ -51,6 +52,7 @@ impl Field {
     fn label(self) -> &'static str {
         match self {
             Self::Defaults => "Default workers",
+            Self::Platforms => "Target platforms",
             Self::Roles => "Worker roles",
             Self::SharedFiles => "Shared references",
             Self::WorkerFiles => "Worker references",
@@ -101,6 +103,7 @@ fn relative_files(root: &std::path::Path, files: Vec<PathBuf>) -> Result<Vec<Pat
 impl Ui {
     pub(super) fn drop_instance(&mut self, index: usize) {
         self.work.remove(index);
+        self.forget_owner(index);
         for job in &mut self.work {
             job.after.retain(|item| *item != index);
             for item in job.after.iter_mut().filter(|item| **item > index) {
@@ -130,6 +133,7 @@ impl Ui {
                 }
             }
             Field::Defaults => self.edit.defaults = values,
+            Field::Platforms => self.edit.platforms = values,
             Field::Roles => {
                 for i in (0..self.work.len()).rev() {
                     if !values.contains(&self.work[i].assignment.role) {
@@ -169,6 +173,7 @@ impl Ui {
             Field::Answer(request) => self.answer_values(request, cx),
             Field::Waits(i) => self.work[i].after.iter().map(ToString::to_string).collect(),
             Field::Defaults => unique(self.edit.defaults.clone()),
+            Field::Platforms => unique(self.edit.platforms.clone()),
             Field::Roles => unique(self.work.iter().map(|job| job.assignment.role.clone())),
             Field::SharedFiles | Field::WorkerFiles => {
                 let files = if field == Field::SharedFiles {
@@ -210,6 +215,13 @@ impl Ui {
                     title: self.item_name(item),
                 })
                 .collect()
+        } else if field == Field::Platforms {
+            PLATFORMS
+                .map(|name| Choice {
+                    id: name.into(),
+                    title: name.into(),
+                })
+                .into()
         } else if field.files() {
             // Suggest only explicitly chosen files. Never crawl a project tree.
             let prior = self

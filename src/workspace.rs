@@ -1,11 +1,15 @@
 //! Runs the Git work that the journal asks for. Jobs are derived from saved
-//! state only and can repeat safely, so a restart continues where it stopped.
+//! state only. A separate supervisor owns each checked merge across restarts.
+mod checks;
+mod drift;
+mod reviews;
 use crate::{
     engine::*,
     paths::Paths,
     worktree::{self, Merge, Tree},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+pub use checks::check_merge;
 use std::{collections::BTreeMap, path::PathBuf, thread, time::Duration};
 
 const CHECK_LIMIT: Duration = Duration::from_secs(600);
@@ -13,10 +17,29 @@ const CHECK_LIMIT: Duration = Duration::from_secs(600);
 /// One worker, or the combined worktree of a task.
 type Key = (Id, Option<Id>);
 enum Step {
-    Create,
-    Edit { role: String },
-    Merge { head: String, check: Option<String> },
+    /// From the last commit of the agent it replaced, if any.
+    Create {
+        from: Option<String>,
+    },
+    Edit {
+        role: String,
+        pause: Duration,
+    },
+    /// Return a killed worker's merge to the last good revision.
+    Undo,
+    Steps {
+        role: String,
+        continues: bool,
+    },
+    Merge {
+        head: String,
+        check: Option<String>,
+    },
     Remove,
+    Discard {
+        head: String,
+        mark: u32,
+    },
 }
 pub(crate) struct Job {
     key: Key,
@@ -29,6 +52,8 @@ enum Done {
     Created,
     Edited { head: String, files: Vec<String> },
     Merged(Merge),
+    Undone,
+    NotUndone(String),
     Removed,
 }
 pub fn tree(paths: &Paths, task: Id, worker: Option<Id>) -> Tree {
@@ -54,27 +79,39 @@ pub(crate) fn jobs(state: &State) -> Vec<Job> {
             });
         };
         let finished = state.settled(task) && state.matches(task, Status::Completed);
-        let mut merging = false;
         for w in task.workers.iter().filter_map(|id| state.workers.get(id)) {
             let Some(workspace) = &w.workspace else {
                 continue;
             };
             let step = match (w.status(), &workspace.head) {
-                (Status::Starting, _) => Step::Create,
+                _ if state.undoing(w) => Step::Undo,
+                _ if w.hold.is_some() => continue,
+                // The first change must already follow every update.
+                (Status::Running, None) if state.awaits_update(w) => continue,
+                _ if let Place::Discarding { head, mark } = &workspace.place => Step::Discard {
+                    head: head.clone(),
+                    mark: *mark,
+                },
+                (Status::Starting, _) => Step::Create {
+                    from: w.checkpoint.as_ref().map(|c| c.commit.clone()),
+                },
+                (Status::Running, None) if w.scenario == Scenario::Steps => Step::Steps {
+                    role: w.config.role.clone(),
+                    continues: w.checkpoint.is_some(),
+                },
                 (Status::Running, None) => Step::Edit {
                     role: w.config.role.clone(),
+                    pause: if w.scenario == Scenario::SlowEdit {
+                        Duration::from_secs(4)
+                    } else {
+                        Duration::ZERO
+                    },
                 },
                 // One merge at a time keeps the last good revision known.
-                (_, Some(head)) if w.merging() => {
-                    if merging {
-                        continue;
-                    }
-                    merging = true;
-                    Step::Merge {
-                        head: head.clone(),
-                        check: combined.check.clone(),
-                    }
-                }
+                (_, Some(head)) if combined.merging == Some(w.id) => Step::Merge {
+                    head: head.clone(),
+                    check: combined.check.clone(),
+                },
                 _ if workspace.place == Place::Removing
                     || (finished && workspace.merged && workspace.place == Place::Open) =>
                 {
@@ -90,39 +127,80 @@ pub(crate) fn jobs(state: &State) -> Vec<Job> {
     }
     found
 }
+/// Before paused work goes on. Somebody else's change must not become part of
+/// the worker's result. An edit that is still running is checked at its end.
+pub(crate) fn check_paused(
+    state: &State,
+    paths: &Paths,
+    task: Id,
+    worker: Option<Id>,
+) -> Result<()> {
+    let Some((found, combined)) = state
+        .tasks
+        .get(&task)
+        .and_then(|t| Some((t, t.combined.as_ref()?)))
+    else {
+        return Ok(());
+    };
+    for w in found.workers.iter().filter_map(|id| state.workers.get(id)) {
+        let Some(workspace) = &w.workspace else {
+            continue;
+        };
+        if worker.is_some_and(|id| id != w.id)
+            || w.status() != Status::Running
+            || workspace.head.is_some()
+            || !w.hold.is_some_and(|h| h.confirmed)
+        {
+            continue;
+        }
+        let base = w.checkpoint.as_ref().map_or(&workspace.base, |c| &c.commit);
+        let tree = tree(paths, task, Some(w.id));
+        worktree::untouched(&combined.repository.root, &tree, base)
+            .with_context(|| format!("{} #{} cannot resume", w.config.name, w.id))?;
+    }
+    Ok(())
+}
 impl Job {
     /// Worktrees are added and removed one at a time. A merge only touches its
     /// own task, and its check may take minutes.
     fn changes_repository(&self) -> bool {
-        matches!(self.step, Step::Create | Step::Remove)
+        matches!(
+            self.step,
+            Step::Create { .. } | Step::Remove | Step::Discard { .. }
+        )
     }
     fn run(self, paths: &Paths) -> Result<Done> {
         let (task, worker) = self.key;
         let tree = tree(paths, task, worker);
         match self.step {
-            Step::Create => worktree::create(&self.root, &tree, &self.base).map(|()| Done::Created),
-            Step::Edit { role } => {
-                let line = format!("- Task {task}, worker {}", worker.unwrap_or_default());
-                worktree::simulate_edit(&self.root, &tree, &role, &line)?;
+            Step::Create { from } => {
+                let from = from.as_ref().unwrap_or(&self.base);
+                worktree::create(&self.root, &tree, from).map(|()| Done::Created)
+            }
+            Step::Steps { role, continues } => {
+                worktree::simulate_steps(&self.root, &tree, &self.base, &role, continues)?;
                 let (head, files) = worktree::finished(&self.root, &tree, &self.base)?;
                 Ok(Done::Edited { head, files })
             }
-            Step::Merge { head, check } => {
+            Step::Edit { role, pause } => {
+                let line = format!("- Task {task}, worker {}", worker.unwrap_or_default());
+                worktree::simulate_edit(&self.root, &tree, &role, &line, pause)?;
+                let (head, files) = worktree::finished(&self.root, &tree, &self.base)?;
+                Ok(Done::Edited { head, files })
+            }
+            Step::Undo => checks::undo(&self, paths).map_or_else(
+                |err| Ok(Done::NotUndone(format!("{err:#}"))),
+                |()| Ok(Done::Undone),
+            ),
+            Step::Merge { check: Some(_), .. } => checks::supervise(&self, paths).map(Done::Merged),
+            Step::Merge { head, check: None } => {
                 let combined = self::tree(paths, task, None);
                 let title = format!("Combine {}", tree.branch);
-                let merge = worktree::combine(&self.root, &combined, &self.tip, &head, &title)?;
-                let merge = match (merge, check) {
-                    (Merge::Done(tip), Some(command)) => worktree::check(
-                        &self.root,
-                        &combined,
-                        &self.tip,
-                        tip,
-                        &command,
-                        CHECK_LIMIT,
-                    )?,
-                    (merge, _) => merge,
-                };
-                Ok(Done::Merged(merge))
+                worktree::combine(&self.root, &combined, &self.tip, &head, &title).map(Done::Merged)
+            }
+            Step::Discard { head, mark } => {
+                worktree::discard(&self.root, &tree, &self.base, &head, mark)
+                    .map(|()| Done::Removed)
             }
             // The combined branch is the result, so it stays.
             Step::Remove => {
@@ -139,21 +217,37 @@ struct Running {
     thread: thread::JoinHandle<Result<Done>>,
 }
 #[derive(Default)]
-pub(crate) struct Pool(BTreeMap<Key, Running>);
+pub(crate) struct Pool {
+    jobs: BTreeMap<Key, Running>,
+    reviews: reviews::Reviews,
+    drift: drift::Drift,
+}
 impl Pool {
-    /// Call only with saved state. A lost result simply runs again.
+    /// Git work for this worker has not returned yet.
+    pub fn working(&self, task: Id, worker: Id) -> bool {
+        self.jobs.contains_key(&(task, Some(worker)))
+    }
+    /// Call only with saved state. Checked merges must be visible to the supervisor.
     pub fn start(&mut self, state: &State, paths: &Paths) {
+        self.reviews.start(state, paths);
+        self.drift.start(state, paths);
         for job in jobs(state) {
             let changes_repository = job.changes_repository();
+            if matches!(job.step, Step::Undo)
+                && let (task, Some(worker)) = job.key
+                && let Err(err) = checks::ask_to_stop(paths, task, worker)
+            {
+                eprintln!("Cannot stop the check of worker {worker}: {err:#}");
+            }
             let busy = self
-                .0
+                .jobs
                 .values()
                 .any(|r| changes_repository && r.changes_repository && r.root == job.root);
-            if busy || self.0.contains_key(&job.key) {
+            if busy || self.jobs.contains_key(&job.key) {
                 continue;
             }
             let (key, root, paths) = (job.key, job.root.clone(), paths.clone());
-            self.0.insert(
+            self.jobs.insert(
                 key,
                 Running {
                     root,
@@ -164,14 +258,16 @@ impl Pool {
         }
     }
     pub fn collect(&mut self, engine: &mut Engine, now: u64) -> Result<()> {
+        self.reviews.collect(engine, now)?;
+        self.drift.collect(engine, now)?;
         let ready: Vec<_> = self
-            .0
+            .jobs
             .iter()
             .filter(|(_, r)| r.thread.is_finished())
             .map(|(key, _)| *key)
             .collect();
         for key in ready {
-            let Some(running) = self.0.remove(&key) else {
+            let Some(running) = self.jobs.remove(&key) else {
                 continue;
             };
             let result = running
@@ -195,6 +291,7 @@ impl Engine {
         let w = self.state.worker(id)?;
         let status = w.status();
         let merging = w.merging();
+        let undoing = self.state.undoing(w);
         let Some(mut workspace) = w.workspace.clone() else {
             return Ok(());
         };
@@ -208,7 +305,11 @@ impl Engine {
             ),
             Ok(Done::Edited { head, files }) if status == Status::Running => {
                 let message = format!("Committed {} file(s) on its own branch", files.len());
-                workspace.unexpected = worktree::outside(&w.scope, &files);
+                if self.state.missed_correction(w) {
+                    workspace.blocked = Some(crate::steer::UNCORRECTED.into());
+                } else {
+                    workspace.unexpected = worktree::outside(&w.scope, &files);
+                }
                 workspace.head = Some(head);
                 workspace.files = files;
                 self.record(now, Change::Workspace(id, workspace))?;
@@ -226,6 +327,16 @@ impl Engine {
                 workspace.blocked = Some(reason);
                 self.record(now, Change::Workspace(id, workspace))
             }
+            Ok(Done::Undone) if status == Status::Stopping => {
+                self.transition(id, now, Status::Cancelled, crate::kill::STOPPED, None)?;
+                self.schedule(now)
+            }
+            Ok(Done::NotUndone(why)) if status == Status::Stopping => {
+                let why = format!("Kill not confirmed. {why}");
+                self.transition(id, now, Status::Interrupted, &why, None)
+            }
+            // The killed merge itself. Its undo follows.
+            Err(_) if undoing => Ok(()),
             Ok(Done::Removed) => {
                 workspace.place = Place::Removed;
                 self.record(now, Change::Workspace(id, workspace))
@@ -240,7 +351,12 @@ impl Engine {
                 workspace.blocked = Some(format!("{err:#}"));
                 self.record(now, Change::Workspace(id, workspace))
             }
-            Err(err) if matches!(workspace.place, Place::Open | Place::Removing) => {
+            Err(err)
+                if matches!(
+                    workspace.place,
+                    Place::Open | Place::Removing | Place::Discarding { .. }
+                ) =>
+            {
                 // A cancelled worker's late error also lands here. Its folder
                 // stays listed with the reason.
                 workspace.place = Place::Kept(format!("{err:#}"));

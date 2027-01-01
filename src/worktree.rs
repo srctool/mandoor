@@ -25,7 +25,7 @@ pub struct Tree {
     pub path: PathBuf,
     pub branch: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Merge {
     Done(String),
     Conflict(Vec<String>),
@@ -116,6 +116,16 @@ enum Found {
     Present { head: String, changes: usize },
 }
 fn inspect(root: &Path, tree: &Tree) -> Result<Found> {
+    inspect_within(root, tree, TIMEOUT)
+}
+
+fn inspect_within(root: &Path, tree: &Tree, timeout: Duration) -> Result<Found> {
+    let deadline = std::time::Instant::now() + timeout;
+    let git = |dir: &Path, args: &[&str]| {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!left.is_zero(), "Git did not finish in time");
+        checkout::git(args, dir, left)
+    };
     let list = git(root, &["worktree", "list", "--porcelain"])?;
     let path = tree.path.canonicalize().unwrap_or(tree.path.clone());
     let entry = list.split("\n\n").find(|entry| {
@@ -123,7 +133,11 @@ fn inspect(root: &Path, tree: &Tree) -> Result<Found> {
             .lines()
             .find_map(|line| line.strip_prefix("worktree "))
             .map(PathBuf::from);
-        found.is_some_and(|found| found == path || found == tree.path)
+        found.is_some_and(|found| {
+            found == path
+                || found == tree.path
+                || (cfg!(windows) && found.canonicalize().is_ok_and(|p| p == path))
+        })
     });
     let Some(entry) = entry else {
         ensure!(
@@ -148,15 +162,57 @@ fn inspect(root: &Path, tree: &Tree) -> Result<Found> {
     );
     Ok(Found::Present {
         head: git(&tree.path, &["rev-parse", "HEAD"])?,
-        changes: git(&tree.path, &["status", "--porcelain"])?.lines().count(),
+        changes: git(
+            &tree.path,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            ],
+        )?
+        .lines()
+        .count(),
     })
+}
+
+/// Used for admission, monitoring, result verification and final approval.
+/// Never repair, clean or check out files for a decision.
+pub(crate) fn verify_combined(root: &Path, combined: &Tree, tip: &str) -> Result<()> {
+    let Found::Present { head, changes } =
+        inspect_within(root, combined, QUICK).context("Cannot verify the combined worktree")?
+    else {
+        bail!("The combined worktree is missing");
+    };
+    ensure!(
+        head == tip,
+        "The combined branch moved. Expected {tip}, found {head}."
+    );
+    ensure!(
+        changes == 0,
+        "The combined worktree has uncommitted changes. Inspect {}.",
+        combined.path.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn verify_checked(root: &Path, combined: &Tree, merged: &str) -> Result<()> {
+    let Found::Present { head, changes } = inspect(root, combined)? else {
+        bail!("The checked worktree is missing");
+    };
+    ensure!(
+        head == merged && changes == 0,
+        "The checked revision or files changed in {}. Let Git ignore files that the check creates, then remove them",
+        combined.path.display()
+    );
+    Ok(())
 }
 
 /// Creates the worktree and its branch at `base`, or accepts an identical one
 /// from an interrupted attempt.
 pub fn create(root: &Path, tree: &Tree, base: &str) -> Result<()> {
     if matches!(inspect(root, tree)?, Found::Missing) {
-        let path = tree.path.to_str().context("Unsupported worktree path")?;
+        let path = crate::platform::command_path(&tree.path)?;
         let parent = tree.path.parent().context("Missing worktree folder")?;
         fs::create_dir_all(parent)?;
         match branch_commit(root, &tree.branch)? {
@@ -175,6 +231,10 @@ pub fn create(root: &Path, tree: &Tree, base: &str) -> Result<()> {
         }
         .with_context(|| format!("Cannot create the worktree at {path}"))?;
     }
+    untouched(root, tree, base)
+}
+/// Nothing was committed, edited or removed since the worktree was created.
+pub fn untouched(root: &Path, tree: &Tree, base: &str) -> Result<()> {
     match inspect(root, tree)? {
         Found::Present { head, changes: 0 } if head == base => Ok(()),
         _ => bail!(
@@ -251,17 +311,20 @@ pub fn overlap(a: &[String], b: &[String]) -> bool {
 
 /// The mock's only real change: one line in a file named after the role. Two
 /// workers with the same role therefore conflict when they start together.
-pub fn simulate_edit(root: &Path, tree: &Tree, role: &str, line: &str) -> Result<()> {
+/// `pause` leaves the change uncommitted for a while, like an agent at work.
+pub fn simulate_edit(
+    root: &Path,
+    tree: &Tree,
+    role: &str,
+    line: &str,
+    pause: Duration,
+) -> Result<()> {
     ensure!(
         matches!(inspect(root, tree)?, Found::Present { .. }),
         "The worktree at {} is gone",
         tree.path.display()
     );
-    let name: String = role
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect();
-    let file = Path::new("mandoor-simulation").join(format!("{name}.md"));
+    let file = simulated_file(role);
     let target = tree.path.join(&file);
     fs::create_dir_all(target.parent().context("Missing folder")?)?;
     let mut text = match fs::read_to_string(&target) {
@@ -274,6 +337,7 @@ pub fn simulate_edit(root: &Path, tree: &Tree, role: &str, line: &str) -> Result
         text.push('\n');
         fs::write(&target, text)?;
     }
+    std::thread::sleep(pause);
     // A repository may ignore this name. The simulation should still show it.
     let file = file.to_str().context("Unsupported file name")?;
     git(&tree.path, &["add", "--force", "--", file])?;
@@ -284,6 +348,155 @@ pub fn simulate_edit(root: &Path, tree: &Tree, role: &str, line: &str) -> Result
         )?;
     }
     Ok(())
+}
+
+/// What a stopped worker left behind.
+pub struct Left {
+    pub head: String,
+    pub steps: Vec<String>,
+    pub files: Vec<String>,
+    /// Edits that were never committed.
+    pub left: Vec<String>,
+}
+fn names(text: &str) -> Vec<String> {
+    text.lines().map(Into::into).collect()
+}
+/// Reads only. Nothing in the worktree changes.
+pub fn progress(root: &Path, tree: &Tree, base: &str) -> Result<Left> {
+    let Found::Present { head, .. } = inspect(root, tree)? else {
+        bail!("The worktree at {} is gone", tree.path.display());
+    };
+    ensure!(
+        contains(root, &head, base),
+        "Branch {} no longer contains its starting commit",
+        tree.branch
+    );
+    let quiet = ["--no-optional-locks", "-c", "core.quotePath=false"];
+    let read = |args: &[&str]| git(&tree.path, &[&quiet[..], args].concat());
+    let range = format!("{base}..{head}");
+    let mut left = names(&read(&["diff", "--name-only", "HEAD"])?);
+    left.extend(names(&read(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+    ])?));
+    Ok(Left {
+        steps: names(&read(&["log", "--reverse", "--format=%s", &range])?),
+        files: names(&read(&["diff", "--name-only", base, &head])?),
+        left,
+        head,
+    })
+}
+
+/// Everything that deleting a worktree and its branch would lose.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Contents {
+    pub head: String,
+    pub steps: Vec<String>,
+    pub files: Vec<String>,
+    /// Edits that were never committed.
+    pub left: Vec<String>,
+    /// Files and folders that Git ignores.
+    pub ignored: Vec<String>,
+    /// Changes when one of the uncommitted files is written again.
+    pub mark: u32,
+}
+/// Reads only. Nothing if the worktree was never created or is gone.
+pub fn contents(root: &Path, tree: &Tree, base: &str) -> Result<Option<Contents>> {
+    if !tree.path.try_exists()? {
+        return Ok(None);
+    }
+    let found = progress(root, tree, base)?;
+    let ignored = names(&git(
+        &tree.path,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?);
+    let mut mark = crc32fast::Hasher::new();
+    for name in &found.left {
+        let data = fs::symlink_metadata(tree.path.join(name)).ok();
+        let data = data.map(|d| (d.len(), d.modified().ok()));
+        mark.update(format!("{name}\n{data:?}\n").as_bytes());
+    }
+    mark.update(ignored.join("\n").as_bytes());
+    Ok(Some(Contents {
+        head: found.head,
+        steps: found.steps,
+        files: found.files,
+        left: found.left,
+        ignored,
+        mark: mark.finalize(),
+    }))
+}
+/// Deletes a worktree and its branch with everything in them, but only while
+/// both still are what the user confirmed.
+pub fn discard(root: &Path, tree: &Tree, base: &str, head: &str, mark: u32) -> Result<()> {
+    if let Some(now) = contents(root, tree, base)? {
+        ensure!(
+            now.head == head && now.mark == mark,
+            "Kept because its files changed after you confirmed. View the changes again"
+        );
+        let path = crate::platform::command_path(&tree.path)?;
+        // One --force accepts changed files. A user's lock still wins.
+        git(root, &["worktree", "remove", "--force", path])
+            .context("Kept because Git refused to remove it. It may be locked")?;
+    }
+    if let Some(now) = branch_commit(root, &tree.branch)? {
+        ensure!(
+            now == head,
+            "Branch {} has commits that you have not seen",
+            tree.branch
+        );
+        let name = format!("refs/heads/{}", tree.branch);
+        git(root, &["update-ref", "-d", &name, head])?;
+    }
+    Ok(())
+}
+
+pub const STEPS: [&str; 3] = [
+    "Step 1 of 3 · Outline",
+    "Step 2 of 3 · Change",
+    "Step 3 of 3 · Check",
+];
+/// Continues after the steps that are already committed. Without a checkpoint
+/// the simulated agent stops with an uncommitted file in the second step.
+pub fn simulate_steps(
+    root: &Path,
+    tree: &Tree,
+    base: &str,
+    role: &str,
+    continues: bool,
+) -> Result<()> {
+    let done = progress(root, tree, base)?.steps.len();
+    for (n, step) in STEPS.iter().enumerate().skip(done) {
+        let file = simulated_file(&format!("{role}-step-{}", n + 1));
+        let target = tree.path.join(&file);
+        fs::create_dir_all(target.parent().context("Missing folder")?)?;
+        fs::write(&target, format!("- {step}\n"))?;
+        ensure!(
+            continues || n != 1,
+            "The simulated agent ran out of quota during step 2 of 3. Its session ended"
+        );
+        let file = file.to_str().context("Unsupported file name")?;
+        git(&tree.path, &["add", "--force", "--", file])?;
+        commit(&tree.path, &["commit", "--quiet", "-m", step])?;
+    }
+    Ok(())
+}
+fn simulated_file(name: &str) -> PathBuf {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    Path::new("mandoor-simulation").join(format!("{name}.md"))
 }
 
 /// Merges one finished item into the combined branch. `tip` is the recorded
@@ -350,9 +563,30 @@ pub fn combine(root: &Path, combined: &Tree, tip: &str, head: &str, title: &str)
     Ok(Merge::Conflict(files.lines().map(Into::into).collect()))
 }
 
+/// Returns the combined branch to the last good revision after a kill.
+pub fn undo(root: &Path, combined: &Tree, tip: &str) -> Result<()> {
+    if matches!(inspect(root, combined)?, Found::Missing) {
+        return Ok(());
+    }
+    let dir = &combined.path;
+    if git(dir, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok() {
+        git(dir, &["merge", "--abort"]).context("Cannot undo an interrupted merge")?;
+    }
+    let now = git(dir, &["rev-parse", "HEAD"])?;
+    ensure!(
+        contains(root, &now, tip),
+        "Branch {} changed outside Mandoor",
+        combined.branch
+    );
+    // Refuses to discard files that the check changed.
+    git(dir, &["reset", "--quiet", "--keep", tip])
+        .context("Cannot return to the last good revision")?;
+    verify_combined(root, combined, tip)
+}
+
 /// Runs the project's own command in a combined worktree. Returns why it did
 /// not pass, with the end of its output.
-fn run_check(dir: &Path, command: &str, limit: Duration) -> Result<Option<String>> {
+fn run_check(dir: &Path, command: &str, limit: Duration, stop: &Path) -> Result<Option<String>> {
     use crate::codex::process::Owned;
     use std::{
         io::{Read, Seek, SeekFrom},
@@ -372,7 +606,7 @@ fn run_check(dir: &Path, command: &str, limit: Duration) -> Result<Option<String
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("cmd");
         // The command line reaches cmd as typed, including its quotes.
-        cmd.raw_arg("/D /S /C \"").raw_arg(command).raw_arg("\"");
+        cmd.raw_arg(format!(r#"/D /S /C "{command}""#));
         cmd.creation_flags(0x08000000);
         cmd
     };
@@ -401,6 +635,10 @@ fn run_check(dir: &Path, command: &str, limit: Duration) -> Result<Option<String
                 Some(code) => format!("The check failed with exit code {code}"),
                 None => "The check was stopped".into(),
             };
+        }
+        if stop.exists() {
+            child.stop()?;
+            break "You killed this work during the check".into();
         }
         if Instant::now() >= deadline {
             child.stop()?;
@@ -432,19 +670,13 @@ pub fn check(
     merged: String,
     command: &str,
     limit: Duration,
+    stop: &Path,
 ) -> Result<Merge> {
     if merged == tip {
         return Ok(Merge::Done(merged));
     }
-    let Some(reason) = run_check(&combined.path, command, limit)? else {
-        let Found::Present { head, changes } = inspect(root, combined)? else {
-            bail!("The check removed the combined worktree");
-        };
-        ensure!(
-            head == merged && changes == 0,
-            "The check changed files in {}. Let Git ignore files that it creates, then remove them",
-            combined.path.display()
-        );
+    let Some(reason) = run_check(&combined.path, command, limit, stop)? else {
+        verify_checked(root, combined, &merged)?;
         return Ok(Merge::Done(merged));
     };
     ensure!(
@@ -488,7 +720,7 @@ pub fn remove(root: &Path, tree: &Tree, base: &str, tip: &str, branch: bool) -> 
                 size(&tree.path).div_ceil(1024)
             );
         }
-        let path = tree.path.to_str().context("Unsupported worktree path")?;
+        let path = crate::platform::command_path(&tree.path)?;
         // Without --force Git checks again for changes and a user's lock.
         git(root, &["worktree", "remove", path])
             .context("Kept because Git refused to remove it. It may be locked")?;
