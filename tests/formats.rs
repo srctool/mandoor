@@ -54,7 +54,7 @@ fn version(paths: &Paths) -> u64 {
 }
 
 /// Written by real runtimes of earlier commits: the first release of the
-/// coordinator, and the last one before journal version 3.
+/// coordinator, and the last ones before journal versions 3 and 4.
 #[test]
 fn journals_of_earlier_builds_open_and_upgrade_on_the_next_save() {
     use Status::*;
@@ -66,6 +66,16 @@ fn journals_of_earlier_builds_open_and_upgrade_on_the_next_save() {
         ),
         (
             "v2-steering",
+            89,
+            BTreeMap::from([
+                ("Completed", 8),
+                ("Cancelled", 5),
+                ("Failed", 1),
+                ("WaitingInput", 1),
+            ]),
+        ),
+        (
+            "v3",
             89,
             BTreeMap::from([
                 ("Completed", 8),
@@ -101,7 +111,7 @@ fn journals_of_earlier_builds_open_and_upgrade_on_the_next_save() {
         }
         // Reading alone must leave the file to the build that wrote it.
         assert_eq!(fs::read(paths.state()).unwrap(), before);
-        assert_eq!(version(&paths), 2);
+        assert!(version(&paths) < u64::from(JOURNAL));
 
         let project = engine.state.projects.values().next().unwrap().clone();
         engine

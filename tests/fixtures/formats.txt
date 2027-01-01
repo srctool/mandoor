@@ -52,7 +52,7 @@ RemoveWorktree
 Release
 ExitIfIdle
 
-journal 3
+journal 4
 Project
 Remove
 Created

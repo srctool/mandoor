@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod sounds;
 pub mod steer;
 pub mod suggest;
+mod texts;
 pub mod timeline;
 #[cfg(any(test, feature = "desktop"))]
 pub mod updates;

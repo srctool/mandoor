@@ -269,7 +269,7 @@ If the folder is unavailable, the task result is unaffected. The project shows t
 
 ### Recovery after a crash
 
-At startup, Mandoor checks the journal version, checksum, event sequence and worker assignments before scheduling work. Journals of versions 1 and 2 upgrade to version 3 on the next write. After that, use a build that understands version 3. A journal from a newer Mandoor is left alone, and the message names the version that wrote it. If recovery stops, preserve the entire runtime directory, including hidden files, before restoring a known good backup. A staged file is never promoted automatically.
+At startup, Mandoor checks the journal version, checksum, event sequence and worker assignments before scheduling work. Journals of versions 1 to 3 upgrade to version 4 on the next write. After that, use a build that understands version 4. A journal from a newer Mandoor is left alone, and the message names the version that wrote it. If recovery stops, preserve the entire runtime directory, including hidden files, before restoring a known good backup. A staged file is never promoted automatically.
 
 Open **Sessions** to see recovered workers and the last confirmed step. Pending questions and approvals retain their original IDs. If the runtime stopped between a simulated approval and its confirmation, the worker is marked **Interrupted** and holds its slot. Review the task before cancelling it. Resending the approval and resuming that worker are blocked. Ordinary disconnected mock workers can be resumed.
 

@@ -5,6 +5,7 @@ use crate::{
     engine::*,
     paths::{Paths, read_json, write_json},
     providers,
+    texts::{self, Texts},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::{collections::BTreeSet, fs, mem, path::Path};
 /// Raise this whenever a saved event changes, including a new kind of event.
 /// An older build then refuses the file by its version, before reading events
 /// that it cannot know. `tests/formats.rs` fails until both agree.
-pub const JOURNAL: u32 = 3;
+pub const JOURNAL: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,9 @@ struct Envelope {
     build: Option<String>,
     revision: Option<Id>,
     crc32: Option<u32>,
+    /// Worker contexts that the events refer to. Each key is its checksum.
+    #[serde(default, skip_serializing_if = "Texts::is_empty")]
+    texts: Texts,
     events: Box<RawValue>,
 }
 
@@ -105,7 +109,7 @@ impl Engine {
             ),
             version => bail!("Unsupported journal version {version}"),
         }
-        let events: Vec<Event> = serde_json::from_str(raw)?;
+        let events: Vec<Event> = texts::supply(stored.texts, || serde_json::from_str(raw))??;
         ensure!(!events.is_empty(), "Unexpected empty journal");
         if stored.schema_version >= 2 {
             ensure!(
@@ -312,12 +316,14 @@ impl Engine {
 
     fn write(&self, paths: &Paths) -> Result<(), SaveError> {
         let publish = || {
-            let events = to_raw_value(&self.journal.events)?;
+            let (events, texts) = texts::collect(|| to_raw_value(&self.journal.events));
+            let events = events?;
             let stored = Envelope {
                 schema_version: JOURNAL,
                 build: Some(env!("CARGO_PKG_VERSION").into()),
                 revision: self.journal.events.last().map(|e| e.id),
                 crc32: Some(crc32fast::hash(events.get().as_bytes())),
+                texts,
                 events,
             };
             mark_history(paths)?;
@@ -531,5 +537,36 @@ pub(crate) mod tests {
         let saved = Engine::load(&paths).unwrap();
         assert_eq!(saved.state.revision, engine.state.revision);
         assert_eq!(saved.state.projects[&projects[0]].name, "p0");
+    }
+
+    #[test]
+    fn a_shared_context_is_saved_once_and_verified() {
+        use Scenario::Input;
+        let (dir, paths, _, mut engine, projects) = lab(&[Input, Input, Input]);
+        let long = "Keep the change inside the reviewed scope. ".repeat(50);
+        fs::write(dir.path().join("agent.md"), &long).unwrap();
+        let c = Coordinator::selected(&paths).unwrap().unwrap();
+        engine
+            .commit(&paths, |e| {
+                for id in projects {
+                    submit(e, &c, id, Input);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let text = fs::read_to_string(paths.state()).unwrap();
+        assert_eq!(text.matches(long.trim()).count(), 1);
+        let loaded = Engine::load(&paths).unwrap();
+        // Clients still get the whole text.
+        let sent = serde_json::to_string(&loaded.state).unwrap();
+        assert_eq!(sent, serde_json::to_string(&engine.state).unwrap());
+        assert_eq!(sent.matches(long.trim()).count(), 3);
+        for (from, to) in [
+            ("reviewed scope", "altered scope"),
+            ("\"texts\"", "\"gone\""),
+        ] {
+            fs::write(paths.state(), text.replacen(from, to, 1)).unwrap();
+            assert!(Engine::load(&paths).is_err(), "{to}");
+        }
     }
 }
