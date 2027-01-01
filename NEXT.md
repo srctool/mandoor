@@ -1,6 +1,6 @@
 # NEXT — Agent Coordinator
 
-> Living specification · v0.80 · 2027-01-02
+> Living specification · v0.81 · 2027-01-02
 > Phase 1 desktop verification continues. Phase 2 has a read-only Codex preview and local Claude Code and Hermes Agent previews.
 
 ## Checkpoint
@@ -128,7 +128,7 @@ Build a lightweight desktop application in Rust and GPUI to coordinate multiple 
 
 **[Starter coordinator](#starter-coordinator)** will let a team reuse specialist roles, skills and workflows across projects. Mandoor will show why it recommends each assignment and let users simulate the plan before spending provider quota.
 
-**[Remote access from a phone](#remote-access-from-a-phone)** will let users monitor work, answer a request or steer a worker from a mobile browser while away from the computer. The computer continues to run the agents.
+**[Remote access from a phone](#remote-access-from-a-phone)** is a low priority for Phase 7. Users will be able to monitor work, answer requests and steer workers from a mobile browser while the computer runs the agents.
 
 ### Desktop targets
 
@@ -954,11 +954,6 @@ This track can start alongside adapter work. The first milestone needs no live p
 | P1 | Mandoor | Project intelligence, context management, [agent communication](#agent-communication) and [autonomy levels](#autonomy-levels). |
 | P2 | Mandoor | [Worker performance evaluation and token and cost optimization](#worker-performance-and-cost) using comparable runs. |
 
-### Remote access milestones
-
-- [ ] First deliver pairing, revocation and a read-only web dashboard for active tasks. Test from a phone on the same network and over a private VPN with the desktop UI closed.
-- [ ] Add control and approval permissions separately. Run the [remote access tests](#remote-access-acceptance) with the mock before exposing each verified adapter action. Then test optional alerts with a locked phone.
-
 ### Phase 1 — Foundation
 - [ ] Establish the [en-US catalog and message lookup](#internationalization-i18n) now. Migrate shared controls, status labels and preflight checks first. Move the remaining text feature by feature as part of development, including the status icon menu, timeline and CLI.
 - [ ] Check the catalog in CI for duplicate keys, missing messages and mismatched arguments. Check new UI changes for hardcoded display text during review.
@@ -1071,13 +1066,20 @@ This phase depends on no later work and can run on the mock at any time.
 
 ### Phase 6 — UX polish
 
-Do this last, once the features in the earlier phases have settled, so each form is tidied once. Until then, fix only UX problems that block use. This phase changes layout and controls, not behavior.
+Polish the desktop UI once the features in Phases 1–5 have settled, so each form is tidied once. Until then, fix only UX problems that block use. Keep behavior unchanged while refining the layout and controls.
 
 - [ ] List every form and dialog, including New Task, Edit assignments, Projects, Workers, Agents, Memory, Settings and request replies. Note where each one departs from **Form controls**.
 - [ ] Move them all to one shared form layout with the same labels, spacing, field widths, errors and button placement.
 - [ ] Rearrange screens that feel unfamiliar to follow Togok, Gitok and common desktop conventions.
 - [ ] Add scrolling and a drag handle for height to every long text field, starting with the task prompt. These fields currently open at a fixed three rows.
 - [ ] Check every form at the minimum window size, in both palettes and with the keyboard only.
+
+### Phase 7 — Remote access and mobile web dashboard
+
+**Low priority.** Defer [remote access](#remote-access-from-a-phone) and the [mobile web dashboard](#mobile-web-dashboard) until after Phase 6. Remote features and their acceptance tests do not block desktop releases or coordinator work.
+
+- [ ] First deliver pairing, revocation and a read-only web dashboard for active tasks. Test from a phone on the same network and over a private VPN with the desktop UI closed.
+- [ ] Add control and approval permissions separately. Run the [remote access tests](#remote-access-acceptance) with the mock before exposing each verified adapter action. Then test optional alerts with a locked phone.
 
 ### Later candidates
 
@@ -1248,6 +1250,8 @@ In a separate run, have the API worker report that it needs a new query helper. 
 - Do not implement speculative future features solely because they appear as open decisions.
 
 ### Changelog
+
+- 2027-01-02 — v0.81 defers remote access and the mobile web dashboard to Phase 7, after desktop UX polish.
 
 - 2027-01-02 — v0.80 plans starter roles, skills, workflow presets and offline coordinator tests, followed by project analysis, worker communication, autonomy and cost reporting. It also adds a roadmap for monitoring and controlling tasks from a paired phone.
 
