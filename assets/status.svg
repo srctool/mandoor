@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Mandoor status icon</title>
+  <g transform="rotate(-6 512 512)">
+    <path fill-rule="evenodd" d="M196 330C196 190 295 100 424 74V68Q424 36 456 36H568Q600 36 600 68V74C729 100 828 190 828 330ZM376 150H424V264H376ZM600 150H648V264H600Z"/>
+    <rect x="104" y="318" width="816" height="112" rx="56"/>
+    <path fill-rule="evenodd" d="M212 490H812V908Q812 980 740 980H284Q212 980 212 908ZM298 706A82 82 0 0 1 462 706H414A34 34 0 0 0 346 706ZM562 706A82 82 0 0 1 726 706H678A34 34 0 0 0 610 706ZM384 768H640C640 940 384 940 384 768Z"/>
+  </g>
+</svg>

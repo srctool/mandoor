@@ -1,0 +1,1370 @@
+mod attach;
+mod choices;
+mod codex;
+mod graph;
+mod mentions;
+mod projects;
+mod repository;
+#[cfg(debug_assertions)]
+mod smoke_flow;
+mod status_icon;
+mod tasks;
+mod timeline;
+mod updates;
+use anyhow::{Context as _, Result, ensure};
+use gpui::{
+    assets::IconName as Icon,
+    base::Button,
+    component::{
+        ActiveTheme, Theme, ThemeMode, ThemeSet,
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        scroll::ScrollableElement,
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use mandoor::{
+    config::*,
+    engine::*,
+    paths::{APP_ID, NAME, PRODUCTION, Paths},
+    preflight::{Check, Outcome, SIGN_IN},
+    runtime::{self, Action as Cmd, View},
+};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+const APP_ICON: &[u8] = if PRODUCTION {
+    include_bytes!("../assets/icon.svg")
+} else {
+    include_bytes!("../assets/icon-dev.svg")
+};
+const APP_ICON_SIZE: f32 = 40.;
+const STARTER: &str = "https://github.com/iamutaki/mandoor-coordinator";
+
+gpui::actions!(
+    mandoor,
+    [
+        Quit,
+        NextField,
+        PreviousField,
+        NextFile,
+        PreviousFile,
+        InsertFile,
+        CloseFiles
+    ]
+);
+const PROSE: &str = "Prose";
+/// Set while the prompt shows its file list.
+const MENTIONS: &str = "Mentions";
+pub fn run(paths: Paths) {
+    open(paths, false)
+}
+pub fn smoke(paths: Paths) {
+    open(paths, true)
+}
+fn install_palette(cx: &mut App) {
+    // Gitok's system pair, plus Mandoor's violet approval indicator.
+    let palette: ThemeSet = serde_saphyr::from_str(include_str!("../assets/gitok.yaml"))
+        .expect("Invalid embedded Gitok palette");
+    Theme::update(cx, |theme| {
+        for config in palette.themes {
+            if config.mode.is_dark() {
+                theme.dark_theme = config.into();
+            } else {
+                theme.light_theme = config.into();
+            }
+        }
+    });
+}
+fn sync_system_theme(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+}
+fn main_window(
+    paths: Paths,
+    check_updates: bool,
+    cx: &mut App,
+) -> gpui::Task<Result<(AnyWindowHandle, Entity<Ui>)>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(710.)), cx)),
+        window_min_size: Some(size(px(870.), px(560.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(NAME.into()),
+            ..Default::default()
+        }),
+        app_id: Some(APP_ID.into()),
+        focus: true,
+        ..Default::default()
+    };
+    gpui::open_window(options, cx, move |window, cx| {
+        sync_system_theme(window, cx);
+        window.observe_window_appearance(sync_system_theme).detach();
+        cx.new(|cx| {
+            cx.observe_window_activation(window, |_: &mut Ui, w, cx| {
+                if w.is_window_active() {
+                    gpui::base::apply_system_reduce_motion(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
+                .detach();
+            Ui::new(paths, check_updates, cx)
+        })
+    })
+}
+fn open(paths: Paths, smoke: bool) {
+    let (tx, rx) = async_channel::unbounded();
+    let app = gpui::application()
+        .with_assets(gpui::assets::AllAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    let reopen = tx.clone();
+    app.on_reopen(move |_| {
+        let _ = reopen.try_send(status_icon::Action::Open);
+    });
+    app.run(move |cx| {
+        gpui::init(cx);
+        install_palette(cx);
+        gpui::base::apply_system_reduce_motion(cx);
+        cx.bind_keys([KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-q"
+            } else {
+                "ctrl-q"
+            },
+            Quit,
+            None,
+        )]);
+        // Multiline fields hold prose, so Tab leaves them instead of indenting.
+        let within = format!("{PROSE} > Input");
+        cx.bind_keys([
+            KeyBinding::new("tab", NextField, Some(&within)),
+            KeyBinding::new("shift-tab", PreviousField, Some(&within)),
+        ]);
+        let within = format!("{MENTIONS} > {PROSE} > Input");
+        cx.bind_keys([
+            KeyBinding::new("down", NextFile, Some(&within)),
+            KeyBinding::new("up", PreviousFile, Some(&within)),
+            KeyBinding::new("enter", InsertFile, Some(&within)),
+            KeyBinding::new("escape", CloseFiles, Some(&within)),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        let window = main_window(paths.clone(), !smoke, cx);
+        let smoke_actions = tx.clone();
+        cx.spawn(async move |cx| {
+            let icon = match status_icon::install(tx).await {
+                Ok(icon) => {
+                    cx.update(|cx| cx.set_quit_mode(QuitMode::Explicit));
+                    icon
+                }
+                Err(error) => {
+                    eprintln!("Status icon unavailable: {error}");
+                    if smoke && !cfg!(target_os = "linux") {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+            };
+            while let Ok(action) = rx.recv().await {
+                match action {
+                    status_icon::Action::Open => {
+                        let new_window = cx.update(|cx| {
+                            cx.activate(true);
+                            if let Some(handle) = cx.windows().first() {
+                                let _ = handle.update(cx, |_, w, _| w.activate_window());
+                                None
+                            } else {
+                                Some(main_window(paths.clone(), !smoke, cx))
+                            }
+                        });
+                        if let Some(window) = new_window {
+                            match window.await {
+                                Err(error) => eprintln!("Cannot reopen {NAME}: {error}"),
+                                Ok((_, view)) if smoke => {
+                                    for _ in 0..100 {
+                                        if view.read_with(cx, |ui, _| ui.connected && ui.rendered) {
+                                            break;
+                                        }
+                                        smoke_pause(30, cx).await;
+                                    }
+                                    assert!(
+                                        view.read_with(cx, |ui, _| ui.connected && ui.rendered)
+                                    );
+                                    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+                                    println!(
+                                        "{NAME} reopened and connected via status icon command"
+                                    );
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                    status_icon::Action::Quit => {
+                        if smoke {
+                            assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+                            #[cfg(target_os = "macos")]
+                            {
+                                let rect = icon.rect().expect("Missing macOS menu bar item");
+                                assert!(rect.size.width > 0 && rect.size.height > 0);
+                                println!("{NAME} menu bar item {rect:?}");
+                            }
+                        }
+                        drop(icon);
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let (handle, entity) = window.await.expect("Cannot open Mandoor window");
+            if smoke {
+                handle
+                    .update(cx, |_, w, cx| {
+                        assert_eq!(cx.theme().mode, ThemeMode::from(w.appearance()));
+                        for (mode, name, background) in [
+                            (ThemeMode::Dark, "Gitok Dark", 0x141518),
+                            (ThemeMode::Light, "Gitok Light", 0xfbfbfc),
+                        ] {
+                            Theme::change(mode, Some(w), cx);
+                            assert_eq!(cx.theme().theme_name().as_ref(), name);
+                            assert_eq!(cx.theme().background, Hsla::from(rgb(background)));
+                        }
+                        sync_system_theme(w, cx);
+                        assert_eq!(cx.theme().mode, ThemeMode::from(w.appearance()));
+                        w.activate_window();
+                    })
+                    .expect("activate smoke test window");
+                // Drive AppKit's actual effectiveAppearance notifications without
+                // changing the user's desktop preferences. No direct Theme::change
+                // calls here: the normal window observer must update the palette.
+                #[cfg(target_os = "macos")]
+                {
+                    let initial = cx.update(|cx| cx.theme().mode);
+                    for (appearance, expected) in [
+                        (Some(WindowAppearance::Light), ThemeMode::Light),
+                        (Some(WindowAppearance::Dark), ThemeMode::Dark),
+                        (None, initial),
+                    ] {
+                        cx.update(|cx| cx.set_window_appearance(appearance));
+                        let mut synced = false;
+                        for _ in 0..50 {
+                            smoke_pause(30, cx).await;
+                            synced = handle
+                                .update(cx, |_, w, cx| {
+                                    ThemeMode::from(w.appearance()) == expected
+                                        && cx.theme().mode == expected
+                                })
+                                .expect("read macOS window appearance");
+                            if synced {
+                                break;
+                            }
+                        }
+                        assert!(synced, "Window did not follow {expected:?} appearance");
+                    }
+                    println!("{NAME} followed live AppKit light, dark and system appearances");
+                }
+                for _ in 0..60 {
+                    smoke_pause(100, cx).await;
+                    if entity.read_with(cx, |v, _| {
+                        v.rendered && v.connected && v.updates.highlight()
+                    }) {
+                        #[cfg(debug_assertions)]
+                        if std::env::var_os("MANDOOR_SMOKE_FLOW").is_some() {
+                            smoke_flow::run(handle, &entity, cx).await;
+                        }
+                        let mut pages = vec![
+                            Page::Projects,
+                            Page::Project(0),
+                            Page::New,
+                            Page::Sessions,
+                            Page::Coordinator,
+                            Page::Agents,
+                            Page::Workers,
+                            Page::Settings,
+                            Page::Tasks(None),
+                        ];
+                        pages.extend(QUEUES.map(|s| Page::Tasks(Some(s))));
+                        entity.read_with(cx, |ui, _| {
+                            if let Some(id) = ui.view.state.projects.keys().next() {
+                                pages.push(Page::Project(*id));
+                            }
+                            if let Some(id) = ui.view.state.tasks.keys().next() {
+                                pages.push(Page::Task(*id));
+                            }
+                        });
+                        pages.push(Page::Dashboard);
+                        for page in &pages {
+                            entity.update(cx, |ui, cx| {
+                                ui.go(*page);
+                                if *page == Page::New {
+                                    ui.prompt_seed = "Draft survives mode changes".into();
+                                }
+                                if *page == Page::Dashboard {
+                                    ui.expand_first_active_role();
+                                }
+                                ui.rendered = false;
+                                cx.notify();
+                            });
+                            for _ in 0..50 {
+                                smoke_pause(30, cx).await;
+                                if entity.read_with(cx, |ui, _| ui.rendered) {
+                                    break;
+                                }
+                            }
+                            assert!(
+                                entity.read_with(cx, |ui, _| ui.rendered),
+                                "Page did not render: {page:?}"
+                            );
+                            if *page == Page::New
+                                && entity
+                                    .read_with(cx, |ui, _| ui.fields.contains_key("description"))
+                            {
+                                for mode in [RunMode::Ask, RunMode::Plan, RunMode::Task] {
+                                    entity.update(cx, |ui, cx| {
+                                        let project = ui.new_project;
+                                        ui.choose_mode(mode);
+                                        assert_eq!(ui.run_mode, mode);
+                                        assert_eq!(ui.new_project, project);
+                                        assert_eq!(
+                                            ui.val("description", cx),
+                                            "Draft survives mode changes"
+                                        );
+                                        assert!(ui.command.is_none() && ui.review.is_none());
+                                        cx.notify();
+                                    });
+                                    smoke_pause(60, cx).await;
+                                }
+                                println!("{NAME} preserved prompt and project across all modes");
+                            }
+                            #[cfg(debug_assertions)]
+                            if matches!(page, Page::Task(_))
+                                && std::env::var_os("MANDOOR_SMOKE_ANSWERS").is_some()
+                            {
+                                smoke_flow::answers(handle, &entity, cx).await;
+                            }
+                            if matches!(page, Page::Project(id) if *id != 0) {
+                                let opened = entity.update(cx, |ui, cx| {
+                                    let Some(c) = &ui.view.coordinator else {
+                                        return false;
+                                    };
+                                    let Some(id) = ui.edit.defaults.first().cloned() else {
+                                        return false;
+                                    };
+                                    let Ok((_, settings)) = ui.edit.role(c, &id) else {
+                                        return false;
+                                    };
+                                    ui.start_role(id, settings);
+                                    ui.rendered = false;
+                                    cx.notify();
+                                    true
+                                });
+                                if opened {
+                                    for _ in 0..50 {
+                                        smoke_pause(30, cx).await;
+                                        if entity.read_with(cx, |ui, _| ui.rendered) {
+                                            break;
+                                        }
+                                    }
+                                    assert!(entity.read_with(cx, |ui, _| ui.rendered
+                                        && ui.fields.contains_key("role-context")));
+                                }
+                            }
+                            if *page == Page::Project(0) {
+                                handle
+                                    .update(cx, |_, window, cx| {
+                                        entity.update(cx, |ui, cx| {
+                                            let Some(Field::Line(input)) = ui.fields.get("name")
+                                            else {
+                                                panic!("Missing project name field");
+                                            };
+                                            input.update(cx, |state, cx| {
+                                                state.set_value("Draft", window, cx)
+                                            });
+                                        });
+                                    })
+                                    .expect("edit smoke test project");
+                                for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
+                                    handle
+                                        .update(cx, |_, w, cx| Theme::change(mode, Some(w), cx))
+                                        .expect("switch palette");
+                                    smoke_pause(65, cx).await;
+                                    entity.read_with(cx, |ui, cx| {
+                                        assert_eq!(cx.theme().mode, mode);
+                                        assert_eq!(ui.page, Page::Project(0));
+                                        assert_eq!(ui.val("name", cx), "Draft");
+                                    });
+                                }
+                                handle
+                                    .update(cx, |_, w, cx| sync_system_theme(w, cx))
+                                    .expect("restore palette");
+                            }
+                        }
+                        println!(
+                            "{} window and IPC ready, {} views rendered",
+                            NAME,
+                            pages.len()
+                        );
+                        if std::env::var_os("MANDOOR_SMOKE_HOLD").is_none() {
+                            if smoke_actions.is_closed() || cfg!(target_os = "linux") {
+                                cx.update(|cx| cx.quit());
+                                return;
+                            }
+                            handle
+                                .update(cx, |_, w, _| w.remove_window())
+                                .expect("close UI");
+                            drop(entity);
+                            assert!(cx.update(|cx| cx.windows().is_empty()));
+                            smoke_actions.try_send(status_icon::Action::Open).unwrap();
+                            smoke_actions.try_send(status_icon::Action::Open).unwrap();
+                            smoke_actions.try_send(status_icon::Action::Quit).unwrap();
+                        }
+                        return;
+                    }
+                }
+                eprintln!("Window or runtime unavailable");
+                std::process::exit(1)
+            }
+        })
+        .detach();
+    });
+}
+
+/// Smoke tests only. macOS stops drawing a covered window, so draw it here
+/// instead of taking focus from whatever the user is doing.
+async fn smoke_pause(ms: u64, cx: &mut AsyncApp) {
+    cx.background_executor()
+        .timer(Duration::from_millis(ms))
+        .await;
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, w, cx| {
+                if !w.is_visible() {
+                    w.draw(cx).clear(cx);
+                }
+            });
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Dashboard,
+    Tasks(Option<Status>),
+    New,
+    Projects,
+    Project(Id),
+    Sessions,
+    Coordinator,
+    Agents,
+    Workers,
+    Settings,
+    Task(Id),
+}
+const QUEUES: [Status; 5] = [
+    Status::Running,
+    Status::WaitingApproval,
+    Status::WaitingInput,
+    Status::Failed,
+    Status::Completed,
+];
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Tasks(None) => "All Tasks",
+            Self::Tasks(Some(s)) => s.label(),
+            Self::New => "New Task",
+            Self::Projects => "Projects",
+            Self::Project(0) => "Add Project",
+            Self::Project(_) => "Project Settings",
+            Self::Sessions => "Sessions",
+            Self::Coordinator => "Coordinator",
+            Self::Agents => "Agents",
+            Self::Workers => "Workers",
+            Self::Settings => "Settings",
+            Self::Task(_) => "Task Details",
+        }
+    }
+}
+
+enum Field {
+    Line(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+struct Ui {
+    paths: Paths,
+    fetching: bool,
+    notice: Option<String>,
+    app_icon: Arc<RenderImage>,
+    view: View,
+    page: Page,
+    connected: bool,
+    health: std::collections::BTreeMap<Id, mandoor::codex::Health>,
+    history: std::collections::BTreeMap<Id, String>,
+    rendered: bool,
+    error: Option<String>,
+    pending: bool,
+    probing: bool,
+    preflight: codex::Preflight,
+    command: Option<Cmd>,
+    fields: HashMap<String, Field>,
+    pickers: HashMap<choices::Field, choices::Picker>,
+    edit: Project,
+    role: Option<String>,
+    role_draft: WorkerSettings,
+    remove_role: Option<String>,
+    new_project: Id,
+    run_mode: RunMode,
+    release: bool,
+    prompt_seed: String,
+    mentions: mentions::Mentions,
+    attachments: Vec<mandoor::attachments::Attachment>,
+    assignments_open: bool,
+    work: Vec<Work>,
+    review: Option<(Id, Draft, Vec<Resolved>)>,
+    checks: Vec<Check>,
+    graph: graph::Graph,
+    selected_worker: Option<Id>,
+    /// The failed work whose role choices are open.
+    reassign: Option<Id>,
+    timeline: timeline::View,
+    updates: updates::Updates,
+}
+type Ctx<'a> = gpui::Context<'a, Ui>;
+fn row() -> Div {
+    div().flex().items_center().gap_2()
+}
+fn col() -> Div {
+    div().flex().flex_col().gap_2()
+}
+fn panel(cx: &App) -> Div {
+    col()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().popover)
+}
+fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+fn heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(14.))
+        .child(text.into())
+}
+/// Multiline fields let Tab move on instead of indenting.
+fn prose(input: Textarea) -> Div {
+    div()
+        .key_context(PROSE)
+        .on_action(|_: &NextField, window, cx| window.focus_next(cx))
+        .on_action(|_: &PreviousField, window, cx| window.focus_prev(cx))
+        .child(input)
+}
+fn pad() -> Div {
+    div().flex_1()
+}
+/// Every clickable element starts here. Tab reaches it, Enter or Space runs it
+/// and the ring appears only during keyboard use. Draw the ring inside so that
+/// scrolling regions and rounded lists cannot clip it.
+fn control(id: impl Into<SharedString>, label: impl Into<SharedString>, cx: &App) -> Button {
+    let t = cx.theme();
+    let band = |color, width: f32| BoxShadow {
+        color,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(width),
+        inset: true,
+    };
+    // The inner band separates the ring from a primary button of similar color.
+    let ring = vec![band(t.background, 3.5), band(t.ring, 2.)];
+    Button::new(id.into())
+        .accessibility_label(label)
+        .line_height(phi())
+        .cursor_pointer()
+        .focus_visible(move |s| s.shadow(ring))
+}
+fn choice(on: bool) -> Toggled {
+    if on { Toggled::True } else { Toggled::False }
+}
+fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    primary: bool,
+    cx: &Ctx,
+    action: impl Fn(&mut Ui, &mut Ctx) + 'static,
+) -> Button {
+    let label = label.into();
+    let t = cx.theme();
+    let bg = if primary { t.primary } else { t.secondary };
+    let fg = if primary {
+        t.primary_foreground
+    } else {
+        t.secondary_foreground
+    };
+    let hover = if primary {
+        t.primary_hover
+    } else {
+        t.secondary_hover
+    };
+    control(id, label.clone(), cx)
+        .gap_2()
+        .px_3()
+        .h(px(29.))
+        .rounded_md()
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .hover(move |s| s.bg(hover))
+        .child(label)
+        .on_click(cx.listener(move |ui, _, _, cx| {
+            action(ui, cx);
+            cx.notify();
+        }))
+}
+fn missing_panel(missing: &[Missing], cx: &App) -> Div {
+    let mut list = panel(cx)
+        .border_color(cx.theme().warning)
+        .child(heading("Reassign before starting new tasks"));
+    for item in missing {
+        list = list.child(item.label());
+    }
+    list.child(hint(
+        "Running sessions keep the settings they started with.",
+        cx,
+    ))
+}
+fn goto(label: &'static str, page: Page, cx: &Ctx) -> Button {
+    button(format!("go-{page:?}"), label, false, cx, move |ui, _| {
+        ui.go(page)
+    })
+}
+fn tone(s: Status, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match s {
+        Status::Failed => t.danger,
+        Status::Running | Status::Completed => t.success,
+        Status::WaitingApproval => t.magenta,
+        Status::WaitingInput => t.warning,
+        _ => t.muted_foreground,
+    }
+}
+fn tag(s: Status, cx: &App) -> Div {
+    let color = tone(s, cx);
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .text_size(px(11.))
+        .text_color(color)
+        .bg(color.opacity(0.08))
+        .child(s.label())
+}
+
+impl Ui {
+    fn new(paths: Paths, check_updates: bool, cx: &mut Ctx) -> Self {
+        let data = paths.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this
+                    .update(cx, |ui, _| ui.updates.installing.is_some())
+                    .unwrap_or(false)
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    continue;
+                }
+                let Ok((cmd, online)) = this.update(cx, |v, cx| {
+                    let cmd = v
+                        .command
+                        .take()
+                        .or_else(|| {
+                            let due = v.timeline.due(&v.page, v.view.state.revision)?;
+                            v.connected.then_some(Cmd::Timeline(due))
+                        })
+                        .unwrap_or(Cmd::Poll(v.view.generation, v.view.state.revision));
+                    if !matches!(cmd, Cmd::Poll(..) | Cmd::Timeline(_)) {
+                        v.pending = true;
+                        cx.notify();
+                    }
+                    (cmd, v.connected)
+                }) else {
+                    break;
+                };
+                let path = paths.clone();
+                let request = cmd.clone();
+                let reply = cx
+                    .background_spawn(async move {
+                        if !online {
+                            return runtime::connect(&path);
+                        }
+                        runtime::send(&path, &request)
+                    })
+                    .await;
+                let failed = reply.is_err();
+                if this
+                    .update(cx, |v, cx| {
+                        v.pending = false;
+                        match reply {
+                            Err(err) => {
+                                v.connected = false;
+                                v.health.clear();
+                                v.error = Some(format!("{err:#}"));
+                            }
+                            Ok(mut res) => {
+                                if !v.connected {
+                                    v.error = None;
+                                }
+                                v.connected = true;
+                                let changed = v.health != res.health || v.history != res.history;
+                                v.history = res.history;
+                                v.health = res.health;
+                                if let Some(data) = res.timeline.take() {
+                                    v.timeline.receive(data);
+                                }
+                                if let Some(view) = res.view.take() {
+                                    v.view = view;
+                                } else if matches!(cmd, Cmd::Poll(..)) {
+                                    if changed || matches!(v.page, Page::Task(_)) {
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                // Polls also carry new snapshots. Only a review replaces its checks.
+                                if v.page == Page::New
+                                    && matches!(cmd, Cmd::Preview(_) | Cmd::ReadOnly(_))
+                                {
+                                    v.checks = res.checks;
+                                }
+                                if let Some(error) = res.error {
+                                    if matches!(cmd, Cmd::LaunchReviewed(_)) {
+                                        v.review = None;
+                                    }
+                                    v.error = Some(error);
+                                } else {
+                                    let cmd = match cmd {
+                                        Cmd::ReadOnly(d) if res.review_id.is_some() => {
+                                            Cmd::Preview(d)
+                                        }
+                                        other => other,
+                                    };
+                                    match cmd {
+                                        Cmd::ConfigureCodex(_) => {
+                                            v.fields.remove("codex-cli");
+                                        }
+                                        Cmd::Launch(_)
+                                        | Cmd::ReadOnly(_)
+                                        | Cmd::LaunchReviewed(_) => {
+                                            if let Some(id) = res.saved {
+                                                v.go(Page::Task(id))
+                                            }
+                                        }
+                                        Cmd::Preview(d)
+                                            if v.page != Page::New
+                                                || v.task_draft(cx).as_ref() != Some(&d) =>
+                                        {
+                                            if let Some(id) = res.review_id {
+                                                v.send(Cmd::DiscardReview(id));
+                                            }
+                                        }
+                                        Cmd::Preview(d) => {
+                                            v.review = res
+                                                .review_id
+                                                .zip(res.preview)
+                                                .map(|(id, configs)| (id, d, configs));
+                                            v.verify_review(cx);
+                                            if v.review.is_none() {
+                                                v.error = Some(
+                                                    "Update the runtime to use reviewed launches."
+                                                        .into(),
+                                                );
+                                            }
+                                        }
+                                        Cmd::Save(_) | Cmd::Remove(_) => v.go(Page::Projects),
+                                        Cmd::Select(_) | Cmd::SelectGit { .. } => {
+                                            v.go(Page::Coordinator)
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(if failed { 1800 } else { 260 }))
+                    .await;
+            }
+        })
+        .detach();
+        let mut ui = Self {
+            paths: data,
+            fetching: false,
+            notice: None,
+            app_icon: cx
+                .svg_renderer()
+                .render_single_frame(APP_ICON, APP_ICON_SIZE / 1024.)
+                .expect("Invalid embedded Mandoor icon"),
+            view: View::default(),
+            page: Page::Dashboard,
+            connected: false,
+            health: Default::default(),
+            history: Default::default(),
+            rendered: false,
+            error: None,
+            command: None,
+            pending: false,
+            probing: false,
+            preflight: Default::default(),
+            fields: HashMap::new(),
+            pickers: HashMap::new(),
+            edit: Project::default(),
+            role: None,
+            role_draft: WorkerSettings::default(),
+            remove_role: None,
+            new_project: 0,
+            run_mode: RunMode::Task,
+            release: false,
+            prompt_seed: String::new(),
+            mentions: Default::default(),
+            attachments: vec![],
+            assignments_open: false,
+            work: vec![],
+            review: None,
+            checks: vec![],
+            graph: Default::default(),
+            selected_worker: None,
+            reassign: None,
+            timeline: Default::default(),
+            updates: Default::default(),
+        };
+        if check_updates {
+            ui.check_updates(cx);
+        } else {
+            ui.smoke_check(cx);
+        }
+        ui
+    }
+    fn open_worker(&mut self, task: Id, worker: Id) {
+        self.go(Page::Task(task));
+        self.selected_worker = Some(worker);
+    }
+    fn go(&mut self, page: Page) {
+        self.selected_worker = None;
+        self.remove_role = None;
+        self.page = page;
+        self.notice = None;
+        self.error = None;
+        self.fields.clear();
+        self.pickers.clear();
+        self.review = None;
+        self.checks.clear();
+        self.role = None;
+        if let Page::Project(id) = page {
+            self.edit = self
+                .view
+                .state
+                .projects
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+        }
+        if page == Page::New {
+            self.run_mode = RunMode::Task;
+            self.prompt_seed.clear();
+            self.mentions = Default::default();
+            self.attachments.clear();
+            self.assignments_open = false;
+            self.pick_project(
+                self.view
+                    .state
+                    .projects
+                    .keys()
+                    .next()
+                    .copied()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    fn send(&mut self, cmd: Cmd) {
+        if !self.connected
+            || self.pending
+            || self.command.is_some()
+            || self.updates.installing.is_some()
+        {
+            self.error = Some("Wait for the runtime to be ready.".into());
+            return;
+        }
+        self.error = None;
+        self.command = Some(cmd);
+    }
+    fn field(
+        &mut self,
+        key: &str,
+        label: &str,
+        value: &str,
+        multi: bool,
+        window: &mut Window,
+        cx: &mut Ctx,
+    ) -> Div {
+        let field = self.fields.entry(key.to_owned()).or_insert_with(|| {
+            if multi {
+                let e = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(3)
+                        .default_value(value.to_owned())
+                });
+                cx.subscribe(&e, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify()
+                    }
+                })
+                .detach();
+                Field::Multi(e)
+            } else {
+                let e = cx.new(|cx| InputState::new(window, cx).default_value(value.to_owned()));
+                cx.subscribe(&e, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify()
+                    }
+                })
+                .detach();
+                Field::Line(e)
+            }
+        });
+        let line = col()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .child(hint(label.to_owned(), cx));
+        match field {
+            Field::Multi(e) if key == "description" => {
+                let ui = cx.weak_entity();
+                let input = Textarea::new(e).on_paste(move |item, _, cx| {
+                    ui.update(cx, |ui, cx| ui.paste(item, cx)).unwrap_or(false)
+                });
+                line.child(prose(input))
+            }
+            Field::Multi(e) => line.child(prose(Textarea::new(e))),
+            Field::Line(e) if matches!(key, "coordinator" | "root" | "history") => {
+                let input = e.clone();
+                let browse = control(format!("browse-{key}"), format!("Browse · {label}"), cx)
+                    .gap_2()
+                    .px_2()
+                    .h(px(29.))
+                    .rounded_md()
+                    .child(Icon::Folder)
+                    .child("Browse")
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let folder = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("Choose folder".into()),
+                        });
+                        let input = input.clone();
+                        cx.spawn_in(window, async move |this, cx| match folder.await {
+                            Ok(Ok(Some(paths))) => {
+                                if let Some(path) = paths.first() {
+                                    let _ = cx.update(|window, cx| {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(path.display().to_string(), window, cx)
+                                        })
+                                    });
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let _ = this.update(cx, |ui, cx| {
+                                    ui.error = Some(err.to_string());
+                                    cx.notify();
+                                });
+                            }
+                            _ => {}
+                        })
+                        .detach()
+                    }));
+                line.child(
+                    row()
+                        .child(div().flex_1().min_w_0().child(Input::new(e)))
+                        .child(browse),
+                )
+            }
+            Field::Line(e) => line.child(Input::new(e)),
+        }
+    }
+    fn val(&self, key: &str, cx: &App) -> String {
+        self.fields
+            .get(key)
+            .map(|f| match f {
+                Field::Line(v) => v.read(cx).value(),
+                Field::Multi(v) => v.read(cx).value(),
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+    fn count(&self, status: Status) -> usize {
+        self.view
+            .state
+            .tasks
+            .values()
+            .filter(|t| self.view.state.matches(t, status))
+            .count()
+    }
+    fn link(&self, page: Page, icon: Icon, cx: &Ctx) -> Button {
+        let t = cx.theme();
+        let active = page == self.page
+            || matches!(
+                (page, self.page),
+                (Page::Projects, Page::Project(_)) | (Page::Tasks(None), Page::Task(_))
+            );
+        let hover = t.sidebar_accent;
+        let label = match page {
+            Page::Tasks(Some(status)) => format!("{} · {} tasks", page.title(), self.count(status)),
+            _ => page.title().to_owned(),
+        };
+        let mut item = control(format!("nav-{page:?}"), label, cx)
+            .aria_selected(active)
+            .w_full()
+            .h(px(29.))
+            .px_2()
+            .rounded_md()
+            .text_size(px(13.))
+            .gap_2()
+            .when(active, |d| d.bg(t.border).font_weight(FontWeight::MEDIUM))
+            .when(!active, |d| d.hover(move |s| s.bg(hover)))
+            .child(icon)
+            .child(page.title())
+            .child(pad());
+        if page == Page::Settings && self.updates.highlight() {
+            item = item.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.primary)
+                    .child("Update"),
+            );
+        }
+        if let Page::Tasks(Some(status)) = page {
+            let n = self.count(status);
+            let color = if n > 0 {
+                tone(status, cx)
+            } else {
+                t.muted_foreground
+            };
+            item = item.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(color)
+                    .child(n.to_string()),
+            );
+        }
+        item.on_click(cx.listener(move |v, _, _, cx| {
+            v.go(page);
+            cx.notify()
+        }))
+    }
+    fn sidebar(&self, cx: &Ctx) -> Div {
+        let mut side = col()
+            .gap_0p5()
+            .w(px(194.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .p_3()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .pb_2()
+                    .child(img(self.app_icon.clone()).size(px(APP_ICON_SIZE)))
+                    .child(heading(NAME)),
+            )
+            .child(button("new", "＋   New Task", true, cx, |v, _| {
+                v.go(Page::New)
+            }))
+            .child(
+                div()
+                    .mt_2()
+                    .child(self.link(Page::Dashboard, Icon::LayoutDashboard, cx)),
+            )
+            .child(hint("TASKS", cx).mt_3().ml_2().mb_1())
+            .child(self.link(Page::Tasks(None), Icon::ListTodo, cx));
+        for (s, icon) in QUEUES.into_iter().zip([
+            Icon::Activity,
+            Icon::ShieldCheck,
+            Icon::MessageCircle,
+            Icon::CircleX,
+            Icon::CircleCheck,
+        ]) {
+            side = side.child(self.link(Page::Tasks(Some(s)), icon, cx));
+        }
+        side.child(hint("MANAGEMENT", cx).mt_3().ml_2().mb_1())
+            .child(self.link(Page::Projects, Icon::Folder, cx))
+            .child(self.link(Page::Sessions, Icon::Terminal, cx))
+            .child(self.link(Page::Coordinator, Icon::Network, cx))
+            .child(self.link(Page::Agents, Icon::Bot, cx))
+            .child(self.link(Page::Workers, Icon::Users, cx))
+            .child(pad())
+            .child(self.link(Page::Settings, Icon::Settings, cx))
+    }
+    fn settings(&mut self, window: &mut Window, cx: &mut Ctx) -> Div {
+        let path = self
+            .view
+            .selection
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let mut body = col().child(heading("Coordinator"));
+        if path.is_empty() {
+            body = body
+                .child(hint(
+                    "Choose a local folder or fetch a Git repository. The address below is the starter coordinator. Replace it to use another one.",
+                    cx,
+                ))
+                .child(row().child(button(
+                    "starter",
+                    "View starter repository",
+                    false,
+                    cx,
+                    |_, cx| cx.open_url(STARTER),
+                )));
+        } else if self.view.warning.is_some() {
+            body = body.child(
+                panel(cx)
+                    .border_color(cx.theme().warning)
+                    .child(heading("Saved coordinator unavailable"))
+                    .child(hint(path.clone(), cx))
+                    .child("If the folder moved, browse to its new location. You can also choose a different coordinator. The saved selection stays until the new folder passes validation."),
+            );
+        } else if let Some(url) = &self.view.repository {
+            body = body.child(hint(format!("Using a fetched copy of {url}"), cx));
+        } else {
+            body = body.child(hint("Choose another folder to switch coordinators.", cx));
+        }
+        // The fetched copy is not a folder for the user to edit.
+        let folder = if self.view.repository.is_some() {
+            String::new()
+        } else {
+            path
+        };
+        body
+        .child(self.field("coordinator","Folder with coordinator.yaml",&folder,false,window,cx))
+        .child(row().child(button("select","Validate & use folder",true,cx,|v,cx|v.send(Cmd::Select(v.val("coordinator",cx).into()))))
+        .child(button("reload","Reload",false,cx,|v,_|v.send(Cmd::Reload))))
+        .child(self.repository_settings(window,cx))
+        .child(hint(format!("{}  ·  Default {DEFAULT_LIMIT} workers per project  ·  Global limit {GLOBAL_LIMIT}",APP_ID),cx))
+        .child(self.codex_settings(window,cx))
+        .child(self.update_panel(cx))
+    }
+    fn catalog(&self, cx: &Ctx) -> Div {
+        let Some(c) = &self.view.coordinator else {
+            return col().child(goto("Set up coordinator", Page::Settings, cx));
+        };
+        let mut body = col()
+            .child(
+                row()
+                    .child(heading(c.name.clone()))
+                    .child(pad())
+                    .child(goto("Settings", Page::Settings, cx))
+                    .child(button("reload", "Reload", false, cx, |v, _| {
+                        v.send(Cmd::Reload)
+                    })),
+            )
+            .child(hint(c.root.display().to_string(), cx));
+        match self.page {
+            Page::Agents => {
+                body = body.child(
+                    panel(cx)
+                        .child(heading("Mock · Simulation"))
+                        .child(hint(
+                            "Local scenarios only. No project files are changed.",
+                            cx,
+                        ))
+                        .child(self.agent_usage(MOCK, cx)),
+                );
+                if !c.agents.contains_key(CODEX) {
+                    body = body.child(
+                        panel(cx)
+                            .child(heading("Codex CLI · codex"))
+                            .child(hint(
+                                if self.view.codex_cli.is_some() {
+                                    "Read-only Ask and Plan · review before sending"
+                                } else {
+                                    "Off · enable in Settings"
+                                },
+                                cx,
+                            ))
+                            .child(self.agent_usage(CODEX, cx)),
+                    );
+                }
+                for profile in c.agents.values() {
+                    body = body.child(
+                        panel(cx)
+                            .child(heading(profile.name.clone()))
+                            .child(hint(
+                                format!(
+                                    "{} · {} · {}",
+                                    profile.id,
+                                    profile.adapter,
+                                    profile.model.as_deref().unwrap_or("default")
+                                ),
+                                cx,
+                            ))
+                            .child(self.agent_usage(&profile.id, cx)),
+                    )
+                }
+            }
+            Page::Workers => {
+                for (id, role) in &c.roles {
+                    body = body.child(
+                        panel(cx)
+                            .child(heading(format!("{}  ·  {id}", role.name)))
+                            .child(self.role_usage(id, cx))
+                            .child(role.instructions.clone()),
+                    )
+                }
+            }
+            _ => {
+                for project in self.view.state.projects.values() {
+                    let missing = project.missing(c);
+                    if !missing.is_empty() {
+                        body = body.child(missing_panel(&missing, cx).child(
+                            row().child(hint(project.name.clone(), cx)).child(goto(
+                                "Edit project",
+                                Page::Project(project.id),
+                                cx,
+                            )),
+                        ));
+                    }
+                }
+                body = body.child(panel(cx).child(c.shared.clone()))
+            }
+        }
+        body
+    }
+    fn usage_line(
+        &self,
+        uses: impl Fn(&Project) -> bool,
+        runs: impl Fn(&Resolved) -> bool,
+        cx: &App,
+    ) -> Div {
+        let state = &self.view.state;
+        let projects = state
+            .projects
+            .values()
+            .filter(|p| uses(p))
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>();
+        let active = state
+            .workers
+            .values()
+            .filter(|w| !w.status().terminal() && runs(&w.config))
+            .count();
+        let projects = if projects.is_empty() {
+            "No project settings use this".to_owned()
+        } else {
+            format!("Used in {}", projects.join(", "))
+        };
+        hint(format!("{projects}  ·  {active} active session(s)"), cx)
+    }
+    fn agent_usage(&self, id: &str, cx: &App) -> Div {
+        self.usage_line(|p| p.uses_agent(id), |r| r.agent == id, cx)
+    }
+    fn role_usage(&self, id: &str, cx: &App) -> Div {
+        self.usage_line(
+            |p| p.overrides.contains_key(id) || p.defaults.iter().any(|role| role == id),
+            |r| r.role == id,
+            cx,
+        )
+    }
+}
+impl Render for Ui {
+    fn render(&mut self, window: &mut Window, cx: &mut Ctx) -> impl IntoElement {
+        self.rendered = true;
+        let content = match self.page {
+            Page::Dashboard => self.dashboard(window, cx),
+            Page::Projects => self.projects(cx),
+            Page::Project(_) => self.project_form(window, cx),
+            Page::New => self.task_form(window, cx),
+            Page::Tasks(status) => self.tasks(status, cx),
+            Page::Task(id) => self.detail(id, window, cx),
+            Page::Sessions => self.sessions(cx),
+            Page::Settings => self.settings(window, cx),
+            _ => self.catalog(cx),
+        };
+        let repair = self.view.warning.is_some() && self.page != Page::Settings;
+        let repair = repair.then(|| goto("Fix in Settings", Page::Settings, cx));
+        let t = cx.theme();
+        let mut body = col().flex_1().min_w_0().h_full().gap_3().p_5().child(
+            row()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(18.))
+                        .child(self.page.title()),
+                )
+                .child(pad())
+                .child(div().size(px(7.)).rounded_full().bg(if self.connected {
+                    t.success
+                } else {
+                    t.warning
+                }))
+                .child(hint(
+                    if !self.connected {
+                        "Reconnecting…"
+                    } else if self.pending {
+                        "Saving…"
+                    } else {
+                        "Runtime connected"
+                    },
+                    cx,
+                )),
+        );
+        for error in [&self.view.warning, &self.error].into_iter().flatten() {
+            body = body.child(div().text_color(t.danger).child(error.clone()));
+        }
+        body = body.when_some(repair, |body, link| body.child(row().child(link)));
+        let quiet = self.health.values().filter(|v| v.warning).count();
+        if quiet > 0 && self.page != Page::Sessions {
+            body = body.child(
+                row()
+                    .child(
+                        div()
+                            .text_color(t.warning)
+                            .child(format!("Quiet Codex workers · {quiet}")),
+                    )
+                    .child(goto("Check sessions", Page::Sessions, cx)),
+            );
+        }
+        row()
+            .gap_0()
+            .size_full()
+            .bg(t.background)
+            .text_color(t.foreground)
+            .text_size(px(13.))
+            .child(self.sidebar(cx))
+            .child(
+                body.child(
+                    div()
+                        .id(format!("view-{:?}", self.page))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(content),
+                ),
+            )
+    }
+}

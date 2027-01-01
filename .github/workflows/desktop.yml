@@ -1,0 +1,83 @@
+name: Desktop
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev xvfb mesa-vulkan-drivers
+      - name: Check source
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features production -- -D warnings
+      - name: Check Intel Mac
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --locked --all-targets --target x86_64-apple-darwin
+      - name: Test both identities
+        run: |
+          cargo test --locked
+          cargo test --locked --features production
+      - name: Verify desktop forms and forced UI exit on Linux
+        if: runner.os == 'Linux'
+        env:
+          MANDOOR_TEST_WINDOW: '1'
+        run: |
+          xvfb-run -a cargo test --locked --test ipc durable_requests -- --nocapture
+          xvfb-run -a cargo test --locked --test ipc -- --ignored --test-threads=1 --nocapture
+          xvfb-run -a cargo test --locked --features production --test ipc durable_requests -- --nocapture
+          xvfb-run -a cargo test --locked --features production --test ipc -- --ignored --test-threads=1 --nocapture
+      - name: Verify desktop forms and forced UI exit on macOS and Windows
+        if: runner.os != 'Linux'
+        env:
+          MANDOOR_TEST_WINDOW: '1'
+        run: |
+          cargo test --locked --test ipc durable_requests -- --nocapture
+          cargo test --locked --test ipc -- --ignored --test-threads=1 --nocapture
+          cargo test --locked --features production --test ipc durable_requests -- --nocapture
+          cargo test --locked --features production --test ipc -- --ignored --test-threads=1 --nocapture
+      - name: Package and open both macOS applications
+        if: runner.os == 'macOS'
+        run: |
+          export MANDOOR_DATA_DIR=$(mktemp -d /tmp/mdr.XXXXXX)
+          scripts/package-macos.sh dev
+          scripts/package-macos.sh prod
+          "target/apps/Mandoor Dev.app/Contents/MacOS/mandoor" --smoke
+          target/apps/Mandoor.app/Contents/MacOS/mandoor --smoke
+      - name: Package and open both Linux applications
+        if: runner.os == 'Linux'
+        run: |
+          export MANDOOR_DATA_DIR=$(mktemp -d)
+          scripts/package-linux.sh dev
+          scripts/package-linux.sh prod
+          for bin in mandoor mandoor-dev; do
+            xvfb-run -a "target/packages/$bin/usr/bin/$bin" --smoke
+          done
+      - name: Package and open both Windows applications
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:MANDOOR_DATA_DIR = Join-Path $env:RUNNER_TEMP 'mdr'
+          ./scripts/package-windows.ps1 dev
+          ./scripts/package-windows.ps1 prod
+          foreach ($name in 'Mandoor', 'Mandoor Dev') {
+            $child = Start-Process -FilePath "target/packages/$name.exe" -ArgumentList '--smoke' -Wait -PassThru
+            if ($child.ExitCode -ne 0) { throw "$name failed to open" }
+          }
