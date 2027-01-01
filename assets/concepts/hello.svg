@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Mandoor hello</title>
+  <path fill="#6bd8ff" d="M388 96H636C744 96 806 104 861 159C918 216 928 280 928 388V636C928 744 918 808 861 865C806 920 744 928 636 928H388C280 928 218 920 163 865C106 808 96 744 96 636V388C96 280 106 216 163 159C218 104 280 96 388 96Z"/>
+  <g stroke="#0b0a16" stroke-width="36" stroke-linejoin="round" stroke-linecap="round" fill="#fffefb">
+  <path fill="#0b0a16" d="M252 787V464C252 96 801 96 801 464V787Z"/>
+  <path d="M199 790V470C199 63 829 63 829 470V790H758V470C758 156 270 156 270 470V790Z"/>
+  <g transform="rotate(-9 452 535)">
+    <path d="M377 640C263 582 263 364 436 334C589 305 685 474 604 613L621 795L308 746Z"/>
+    <ellipse cx="391" cy="479" rx="25" ry="47" fill="#0b0a16" stroke="none"/>
+    <path d="M548 448L503 478L545 499" fill="none" stroke-width="29"/>
+    <path d="M419 535L503 541C503 632 416 623 419 535Z" fill="#ff4676" stroke-width="24"/>
+  </g>
+  <path d="M759 333L620 210Q592 184 582 225L561 830Q560 873 598 851L741 772Q765 759 765 732V380Q765 344 759 333Z" fill="#ff794c"/>
+  <ellipse cx="629" cy="553" rx="25" ry="35" fill="#0b0a16" stroke="none"/>
+  <path d="M193 790H545M158 301L202 317M210 198L246 239" fill="none"/>
+  <ellipse cx="546" cy="685" rx="54" ry="59"/>
+  <path d="M319 628C290 542 146 598 180 683Q198 739 265 720Q334 702 319 628Z"/>
+  </g>
+  
+</svg>
