@@ -269,7 +269,7 @@ If the folder is unavailable, the task result is unaffected. The project shows t
 
 ### Recovery after a crash
 
-At startup, Mandoor checks the journal version, checksum, event sequence and worker assignments before scheduling work. Journals of versions 1 and 2 upgrade to version 3 on the next write. After that, use a build that understands version 3. A journal from a newer Mandoor is left alone, and the message names the version that wrote it. If recovery stops, preserve the entire runtime directory, including hidden files, before restoring a known good backup. A staged file is never promoted automatically.
+At startup, Mandoor checks the journal version, checksum, event sequence and worker assignments before scheduling work. Journals of versions 1 to 3 upgrade to version 4 on the next write. After that, use a build that understands version 4. A journal from a newer Mandoor is left alone, and the message names the version that wrote it. If recovery stops, preserve the entire runtime directory, including hidden files, before restoring a known good backup. A staged file is never promoted automatically.
 
 Open **Sessions** to see recovered workers and the last confirmed step. Pending questions and approvals retain their original IDs. If the runtime stopped between a simulated approval and its confirmation, the worker is marked **Interrupted** and holds its slot. Review the task before cancelling it. Resending the approval and resuming that worker are blocked. Ordinary disconnected mock workers can be resumed.
 
@@ -278,6 +278,12 @@ Open **Sessions** to see recovered workers and the last confirmed step. Pending 
 If the disk is full or the data folder cannot be written, the runtime keeps running. Results that agents already reported wait in memory, and Mandoor tries to save them about once a second. Until that works, the window shows the reason, no new work starts and every action is refused without changing anything, including **Cancel** and **Kill**. The task list keeps showing the last saved state. If the runtime stops before it can save, those results are lost and the affected external sessions come back as **Interrupted**.
 
 If one worker reaches a state that Mandoor cannot record, only that worker stops and shows the reason. Other workers and projects continue.
+
+### Runtime log
+
+The runtime writes problems to `logs/runtime.log` in the data folder, one line each with its time in UTC. This includes crashes and failed saves. Prompts and answers are not logged. A log over 1 MB is set aside as `runtime.old.log` at the next start, and only one older file is kept.
+
+Well-known key formats, such as GitHub, OpenAI, AWS, Google and Slack keys and private key blocks, are replaced with `[key removed]` in the log and in agent answers before they are saved. Other secrets are not recognized. Your own task descriptions, references and instructions are saved as you wrote them.
 
 ### After an update
 

@@ -1,6 +1,6 @@
 # NEXT — Agent Coordinator
 
-> Living specification · v0.76 · 2027-01-02
+> Living specification · v0.81 · 2027-01-02
 > Phase 1 desktop verification continues. Phase 2 has a read-only Codex preview and local Claude Code and Hermes Agent previews.
 
 ## Checkpoint
@@ -85,7 +85,7 @@
 
 **Project worker controls** — Project, worker and assignment model selectors search the agent profile’s optional YAML `models` list. See [the setup guide](README.md) for the format. The default, inherited value and custom IDs remain available. Model discovery and authorization are separate from this list. Searchable multi-select comboboxes cover default roles, project and worker references, and assignments. Each role has an enabled switch. Both macOS flavors passed the isolated GPUI keyboard test in both palettes, including typing a filter, keeping a hidden selection, deselecting a role, Escape, Tab and Space. A separate keyboard check selected Tests on one request and Tests plus Documentation on another. Each draft stayed independent during polling. Native CI now runs this check. Confirm visual focus and file picker behavior on native desktops.
 
-**Native CI** — The [branch workflow for 88cfe47](https://github.com/srctool/mandoor/actions/runs/53124412542) passed on macOS. Linux stopped at the icon conversion Clippy check. Windows failed when fetching the temporary Git coordinator. This working tree uses fixed-size pixel chunks and file URLs built by the URL library, including for paths containing spaces. It also normalizes Windows drive paths for Git. Verify with a new native run after the changes are published. Pull request 1 merged that commit into `main`. These fixes are committed locally on `runtime-foundation` and have not been pushed.
+**Native CI** — The [branch workflow for 88cfe47](https://github.com/srctool/mandoor/actions/runs/53124412542) passed on macOS. Linux stopped at the icon conversion Clippy check. Windows failed when fetching the temporary Git coordinator. This working tree uses fixed-size pixel chunks and file URLs built by the URL library, including for paths containing spaces. It also normalizes Windows drive paths for Git. Verify with a new native run after the changes are published. Pull request 1 merged that commit into `main`. Pull request 2 merged these fixes. Its [native run](https://github.com/srctool/mandoor/actions/runs/53173237858) then stopped on Linux and Windows at one Clippy error in `src/ui/sounds.rs`, before any test ran there. The fix is committed locally on `adapter-foundation`. The desktop code cannot be checked for those systems from a Mac, so only a new native run can confirm it. macOS passed every check except `paused_work_resumes_only_in_an_unchanged_worktree`, which timed out in all three runs and is not fixed yet. It waits for the short moment in which a worker awaits its update, and both workers had already finished there. The likely cause is the test and not the product, but that is unconfirmed. Fix this first.
 
 **Kill** — Task details and the **Running** list offer **Kill task**, and each open worker of a larger task offers **Kill worker**, both behind one confirmation. The kill is saved before anything stops. Queued workers end at once, open requests close without approval, later replies and results are refused, and a restart continues the kill. A merge check that is running is stopped together with its child processes, and the combined branch returns to the last good revision. A worker shows **Killed** only after its Git work and merge have ended. If that cannot be confirmed, it shows **Kill not confirmed** with the reason, keeps its slot and the lock on the combined worktree, and can be tried again. Killed work cannot be retried, handed off or accepted, and its files stay in its worktree. Tests covered running, queued, interrupted, waiting and merging workers, a runtime loss right after the kill, an unconfirmed stop, and another task that kept running. CLI fixtures for Codex and Claude Code lost their process and its child before they showed **Killed**. The Hermes fixture shows **Kill not confirmed**, because its gateway can go on after the client ends. If the runtime is lost, the process of an external worker can survive it. The journal records when each process started. A later runtime ends a killed survivor only if its ID, start time and process group still match, and otherwise signals nothing and keeps **Kill not confirmed**. Tests covered a kill before and after the loss. Linux uses the boot ID and start ticks, which have only been compiled, and Windows jobs end with their runtime. The code is in `src/kill.rs` and `src/codex/process.rs`.
 
@@ -107,7 +107,7 @@
 
 **Sounds, first part** — `src/sounds.rs` chooses at most one sound per look at the task state, the most urgent first and at least two seconds apart. A worker that fails while others continue is silent, nothing repeats, and a request that closed during the gap is not announced late. Opening the app plays one sound if something still waits. **Settings → Sounds** has a main switch, volume, and **Preview** and a switch per event, saved in the flavor's `settings.yaml`. The sounds are short tones made in code, so they need no license. Playback works on macOS until the user quits the UI, also with the window closed. **Mute sounds** in the status icon menu shows and changes the same saved choice, also without a window. A test sends the menu command but does not click the menu itself. Tests choose sounds but stay silent, and nobody has judged by ear yet whether the sounds are easy to tell apart. An optional reminder, off by default, repeats every five minutes while a request waits and stops when the last one closes. Focus, Windows and Linux are missing.
 
-**Resume here** — Updated 2027-01-02 at 00:35 WIB. Keep this single checkpoint. Provider runs on fixtures, Project Memory, the Product Owner interview, the mock checkpoint handoff, Kill, **Restart with corrections**, **Discard changes**, the scope warning, Project Memory search, worker specializations, target platforms, **Add Context**, **Steer**, **Pause**, results with owners and checks, **Return for correction**, results proposed by a Plan, **Replan**, suggested recipients, the worktree check on **Resume**, the rule for unconfirmed corrections and **Sounds** with its reminder and the notice about missed updates (v0.74) passed on macOS arm64 dev and prod: 137 regular tests and five desktop tests per flavor, Clippy with warnings denied and compile checks for the other platforms. Version 0.75 passed 146 regular tests and five desktop tests per flavor, the isolation test with both rebuilt packages, Clippy for both flavors and for the Windows and Linux core, and the Intel compile check. Nobody has looked at the message about failed saves or the notice about missed updates on screen yet. One desktop run on 2027-01-01 opened **Need Approval** by itself during the release step and passed on every later run, so watch for it. Worktree tests can time out when several builds run at once. The work is committed locally on `runtime-foundation`, which starts at `main`. Pushing needs authorization. Next, if the user agrees: the three **Proposed** foundation items in Phases 1 and 2, with the adapter contract before any live Claude Code prompt. After that: a reviewed continuation in a fresh session for agents without live input. It sends a new prompt, so build it on the existing provider review (`ReviewAccount` and `Pins`) and test it with the Codex fixture only. Ask the user to listen to the previews. Before any live Claude Code prompt, verify isolation of hooks, workspace discovery, writes and session storage separately. Decide the Hermes route first. Step 4 still needs spoken VoiceOver and the [one-minute reading exercise](README.md#desktop-verification). Step 3 needs native Windows verification of the quoted check and descendant timeout.
+**Resume here** — Updated 2027-01-02 at 00:51 WIB. Keep this single checkpoint. Provider runs on fixtures, Project Memory, the Product Owner interview, the mock checkpoint handoff, Kill, **Restart with corrections**, **Discard changes**, the scope warning, Project Memory search, worker specializations, target platforms, **Add Context**, **Steer**, **Pause**, results with owners and checks, **Return for correction**, results proposed by a Plan, **Replan**, suggested recipients, the worktree check on **Resume**, the rule for unconfirmed corrections and **Sounds** with its reminder and the notice about missed updates (v0.74) passed on macOS arm64 dev and prod: 137 regular tests and five desktop tests per flavor, Clippy with warnings denied and compile checks for the other platforms. Version 0.75 passed 146 regular tests and five desktop tests per flavor, the isolation test with both rebuilt packages, Clippy for both flavors and for the Windows and Linux core, and the Intel compile check. Nobody has looked at the message about failed saves or the notice about missed updates on screen yet. One desktop run on 2027-01-01 opened **Need Approval** by itself during the release step and passed on every later run, so watch for it. Worktree tests can time out when several builds run at once. Version 0.79 passed 152 regular tests and five desktop tests per flavor, the isolation test with both rebuilt packages, the Intel compile check and Clippy for both flavors and for the Windows and Linux core. Pull request 2 is merged. The work after it is committed locally on `adapter-foundation`, and pushing needs authorization. Next: neutral adapter events before any live Claude Code prompt. After that: a reviewed continuation in a fresh session for agents without live input. It sends a new prompt, so build it on the existing provider review (`ReviewAccount` and `Pins`) and test it with the Codex fixture only. Ask the user to listen to the previews. Before any live Claude Code prompt, verify isolation of hooks, workspace discovery, writes and session storage separately. Decide the Hermes route first. Step 4 still needs spoken VoiceOver and the [one-minute reading exercise](README.md#desktop-verification). Step 3 needs native Windows verification of the quoted check and descendant timeout.
 1. A live test of cancellation or runtime loss during a run needs fresh consent for additional synthetic requests. The approved Ask and Plan have already run. Keep Codex Task disabled until workspace isolation and interactive approvals are verified.
 2. Check a native workflow for the next branch before merging it into `main`. Publication and merge need authorization. A signed upgrade and rollback need Developer ID credentials and two authorized tags.
 3. Writing directly in a project without Git needs a decision because the mock has no rollback there. An integration assignment for conflicts and step 6 need an adapter that can edit files.
@@ -125,6 +125,10 @@ Build a lightweight desktop application in Rust and GPUI to coordinate multiple 
 **[Prepare before execution](#prepare-before-execution) (proposed)** lets a user describe an outcome and review how Mandoor will divide the work, what each agent needs and how the team will prove the result. If a check fails, Mandoor can trace it back to the responsible assignment.
 
 **[Live Task Steering](#live-task-steering)** will let users add context or redirect work while a task runs, even when no worker has asked a question. Users can see who received each update and which results need another check.
+
+**[Starter coordinator](#starter-coordinator)** will let a team reuse specialist roles, skills and workflows across projects. Mandoor will show why it recommends each assignment and let users simulate the plan before spending provider quota.
+
+**[Remote access from a phone](#remote-access-from-a-phone)** is a low priority for Phase 7. Users will be able to monitor work, answer requests and steer workers from a mobile browser while the computer runs the agents.
 
 ### Desktop targets
 
@@ -156,6 +160,9 @@ Ship the first runnable desktop build with both flavors. Select the flavor expli
 - **Agent:** execution backend or CLI adapter (provider-independent). An agent may run multiple worker instances.
 - **Worker:** reusable role defined by a coordinator or a single project. A project can inherit a shared role, customize it locally, or define its own. Identify roles by scope and stable ID.
 - **Worker specialization:** an optional child role that inherits instructions from its parent and adds expertise for a domain, platform or technology. Selecting it creates one worker instance for the assignment.
+- **Skill:** reusable instructions and checks for a technique. A worker can use several skills in one assignment without starting more workers.
+- **Workflow preset:** an editable starting plan for a type of task. It names roles, dependencies, expected outputs and checks independently of the agent or model.
+- **Mandoor runtime:** the process that resolves coordinator definitions against project settings, enforces permissions, schedules work and verifies outcomes.
 - **Worker instance:** one assignment of a worker to a task, with its own identity, agent, model, instructions, execution state, and session.
 - **Task:** one user-defined objective for a selected project, assigned to one or more workers with chosen agents and models. Its mode determines whether the result is an answer, a plan, or executed work.
 - **Work item:** one independently checkable part of a task, with an owner role, a write scope, checks and the items it waits for. Each attempt runs in one worker instance.
@@ -186,6 +193,60 @@ The Phase 1 release checker reads [srctool/mandoor on GitHub Releases](https://g
 - [x] Preview affected assignments before removal. Require reassignment or report missing references before launch. Keep running sessions on their resolved configuration and refresh the graph for subsequent assignments.
 - [x] Validate configuration and report errors clearly.
 - [x] Version the configuration schema. Validate before applying changes, preserve the last usable configuration on failure, and report unsupported versions with migration guidance.
+
+### Starter coordinator
+
+The app already supports [worker specializations](#worker-specializations). The starter checkout has 12 general roles. The requirements below extend that checkout and the Mandoor loader. Keep existing projects and custom coordinators usable without any of the new definitions.
+
+#### Starter worker specializations
+
+- [ ] In `mandoor-coordinator`, add Markdown roles and declare their parents in `coordinator.yaml`. Start with **Developer → Mobile Developer → Flutter Developer** and **Developer → Backend Developer → Go Developer**. Cover the other [Developer paths](#worker-specializations) in subsequent batches. Give each specialist a scope, required inputs, deliverables, checks and conditions for asking for help.
+- [ ] Specialize Reviewer by technology, Tester by platform and test type, Architect by domain and DevOps by infrastructure. Start with Flutter and Go reviewers, a mobile tester and an API contract tester. Add Migration Specialist under Developer for migration planning, execution and recovery. Keep independent review in a separate non-author session.
+- [ ] Add the following roles to the starter catalog. Offer each only when its responsibility applies. An Integration Engineer specializes Developer and follows the existing integration and authorship rules.
+
+| Role | Responsibility |
+| --- | --- |
+| Researcher | Compare alternatives, cite sources and state uncertainties. |
+| Business Analyst | Map business rules, exceptions and acceptance examples. |
+| Database Engineer | Review schemas, queries and data migrations. |
+| API Designer | Agree on request, response, error and compatibility contracts. |
+| Accessibility Reviewer | Check keyboard navigation, screen readers and contrast. |
+| Localization Specialist | Check message keys, arguments, plurals and layout using the en-US catalog. |
+| Dependency Manager | Check versions, compatibility and upgrade impact. |
+| Site Reliability Engineer | Define reliability checks, observability and recovery procedures. |
+| Data Engineer | Specify data transformations, validation and failure handling. |
+| Integration Engineer | Resolve conflicts and verify the combined revision. |
+| Documentation Reviewer | Check instructions and examples against the implementation. |
+
+#### Skill library
+
+- [ ] Give each skill a stable ID, applicability criteria, instructions and expected evidence. Let several roles reference the same skill. Resolve each selected skill once per worker and show its source. A skill grants no tools or permissions.
+- [ ] For Flutter, offer Dart, state management (Riverpod, BLoC or Provider), Clean Architecture, widget testing, performance optimization and internationalization. Select the relevant subset for the assignment. A Riverpod screen should receive Riverpod guidance without loading BLoC and Provider too.
+
+#### Workflow presets
+
+- [ ] Recommend a preset from the brief and project context. Explain the match and let the user choose another preset or plan manually. Expand it into ordinary editable work items in [Prepare](#prepare-before-execution). Keep independent work parallel, use the smallest team that covers required checks and flag a missing owner before launch.
+- [ ] Treat these roles as starting suggestions. Apply the [standard SDLC](#standard-sdlc-workflow) checks for the actual scope. Opening a preset never starts work or approves a release.
+
+| Preset | Suggested roles | Evidence to request |
+| --- | --- | --- |
+| Bug Fix | Developer, Reviewer, Tester | Reproduction and passing regression test |
+| New Feature | Product Analyst, Architect, Developer, Tester, Reviewer | Acceptance examples and combined checks |
+| New Project | Product Analyst, Architect, UI/UX Designer, Developer, DevOps | Reproducible setup and smoke test |
+| Refactoring | Architect, Developer, Reviewer, Tester | Preserved behavior before and after |
+| Performance | Performance Engineer, Developer, Tester | Comparable measurements on the same workload |
+| UI Redesign | UI/UX Designer, Developer, Accessibility Reviewer | Interaction states and accessibility results |
+| Release | Tester, DevOps, Technical Writer, Release Manager | Verified artifacts, release notes and rollback steps |
+| Research | Researcher, Architect, Product Analyst | Sourced trade-offs and open questions |
+| Code Audit | Reviewer, Architect, Tester | Findings linked to files and reproducible evidence |
+| Migration | Architect, Migration Specialist, Developer, Tester | Data validation and a tested recovery path |
+
+#### Project intelligence and context management
+
+- [ ] On registration or refresh, inspect relevant local manifests and configuration per module. Identify languages, frameworks, dependency versions, architecture, state management, databases and ORMs, tests, design system, CI/CD, coding conventions and target platforms. Cite file evidence, distinguish declared from inferred values and let users correct them. Keep unknowns explicit. Respect project exclusions, skip secrets and never run project scripts during discovery.
+- [ ] Check relevant manifest contents before recommending a technology. For example, confirm the Flutter SDK dependency in `pubspec.yaml` so a Dart-only package does not select Flutter. Respect disabled roles, explicit assignments and project settings.
+- [ ] Assemble each worker's context from shared rules, project knowledge, inherited role instructions, selected skills, task instructions, verified dependency results and [live updates](#live-task-steering). Preserve the configured precedence and show the source of each part.
+- [ ] Show a context budget per worker. Deduplicate repeated references, flag stale sources and surface conflicting instructions before execution. Offer a reviewable summary for long sessions with decisions, evidence, blockers and unfinished steps. If required context cannot fit, identify the excess and ask what to trim. Preserve mandatory rules and the original checkpoint.
 
 ### Prepare before execution
 
@@ -346,6 +407,20 @@ Optional supporting roles can evolve with project needs. Select only those relev
 - [ ] Track task and worker progress, results, and failures.
 - [x] Support explicit cancellation; do not equate closing the UI with cancellation.
 
+### Autonomy levels
+
+- [ ] Let a project set an autonomy limit and a task choose a level within it. Show the effective level, actions that can proceed and decisions that still need the user. Preserve existing behavior when unset. A level can narrow the selected mode, adapter capabilities and permissions. It cannot expand them.
+
+| Level | Allowed behavior within the reviewed scope |
+| --- | --- |
+| 0 — Observe | Read permitted context and report observations. |
+| 1 — Propose | Recommend a plan or changes and stop before execution. |
+| 2 — Assisted | Ask before executing each proposed work item. |
+| 3 — Supervised | Schedule approved items and pause at required decisions or unexpected changes. |
+| 4 — Autonomous | Coordinate execution, verification and bounded corrections within the approved plan. Escalate when a limit is reached or the plan must change. |
+
+- [ ] Keep **Ask** and **Plan** read-only. Preserve explicit start, independent review and all required approvals, including destructive operations, sensitive external actions and publication. At level 4, limit automatic corrections to self-check failures within a reviewed attempt budget. A reviewer rejection still requires **Return for correction**. Stop on uncertain side effects.
+
 ### Preflight and execution
 - [x] Before launch, check project access, coordinator configuration, agent availability, authentication, model, required capabilities, and workspace conflicts. Report each check as passed, failed, or unverified with a reason. Block missing prerequisites and unresolved write conflicts.
 - [ ] Enforce project and global capacity before starting workers. Isolate or serialize writes to the same workspace. Continue scheduling eligible work from other projects when a project is full.
@@ -396,6 +471,23 @@ Use **Kill** when an agent ignores its instructions, invents facts or changes th
 - [x] Have Mandoor inspect manifests locally within each work item's module or submodule. Use signals from `Cargo.toml`, `go.mod`, `pubspec.yaml` or `package.json` to help the coordinator suggest an enabled specialization. Show the evidence in the plan. Keep the project default when evidence is ambiguous and respect explicit assignments. Never enable a role automatically.
 - [x] Show in the review how many workers can start together and why each remaining item waits. Point out overlapping write scopes and plans that run entirely in sequence.
 
+#### Agent communication
+
+- [ ] Route structured messages through the runtime within one task. Record a message ID, type, sender and recipient instances and sessions, work item, time, delivery status and any relevant revision or evidence reference. Expose the exchange in the local timeline. Keep content out of shared configuration and history exports.
+
+| Message | Purpose |
+| --- | --- |
+| `QUESTION` | Ask another worker for clarification. |
+| `DECISION` | Communicate a decision with its source and scope. |
+| `BLOCKER` | Explain what prevents an item from continuing. |
+| `DEPENDENCY` | Request an input from its owner. |
+| `CHANGE_REQUEST` | Propose a correction with evidence. |
+| `CONTRACT` | Share a versioned interface agreement. |
+| `HANDOFF` | Identify the result, checkpoint and next unfinished action. |
+| `ESCALATION` | Ask the coordinator or user to resolve an outstanding decision. |
+
+- [ ] Reuse delivery receipts and recovery rules from [Live Task Steering](#live-task-steering). Reject duplicate, stale and cross-project deliveries. Messages cannot approve actions, change ownership or alter dependencies by themselves. Route plan changes through **Replan** and transfers through [Switch agent](#dynamic-handoff-between-agents). Hold only affected work and restrict sensitive findings to the private coordinator session.
+
 #### Dynamic handoff between agents
 
 - [ ] Let the user request a handoff during a run or after an interruption. The coordinator can suggest a replacement. Keep the task and work item IDs, role, dependencies, mode, write scope and acceptance criteria. Let independent items continue.
@@ -429,6 +521,11 @@ Use **Kill** when an agent ignores its instructions, invents facts or changes th
 #### Recover and measure
 - [x] Record each worktree, branch, base commit and merge before and after the operation. After a restart, compare the records with Git before continuing. Never repeat a merge with an unknown outcome or delete an unrecognized worktree.
 - [x] Show elapsed time, total worker time, waiting time, conflicts and token counts per task so users can compare parallel and sequential runs.
+
+#### Worker performance and cost
+
+- [ ] Compare similar tasks by role, agent, model and workflow. Show the sample size, elapsed and waiting time, first-pass checks, corrections, failures and verified outcomes. Link back to the attempts and distinguish mock from live runs.
+- [ ] Break down reported input and output tokens by attempt, including retries and handoffs. Show estimated cost only with a known rate, currency and pricing date. Mark incomplete usage or prices as unknown. Suggest trimming duplicate context or redundant steps and compare the effect on cost and quality without skipping required checks.
 
 ### Live Task Steering
 
@@ -485,6 +582,16 @@ Use **Kill** when an agent ignores its instructions, invents facts or changes th
 - [x] Keep the full timeline readable after the task ends, after a restart and after its role, agent or project settings change.
 - [x] For projects with a history folder, add event times, roles, outcomes and the reasons Mandoor wrote to the task summary. Keep answers, text typed by users and worker messages in the local journal only.
 
+### Remote access from a phone
+
+Build a responsive web dashboard for the same user on a paired phone or browser. Keep access off by default. The first version uses HTTPS on a private network. Away from home or the office, connect both devices through a private VPN. The host must be awake, connected and running Mandoor. Closing the desktop window must leave remote access available during active work.
+
+- [ ] **Pair on desktop.** In **Settings → Remote access**, select projects, scan a short-lived single-use QR code with the phone and confirm the matching device on desktop. Default to **View only**. Grant **Control** and **Approvals** separately per device and project. List last activity and let the user revoke one device or disable all access immediately.
+- [ ] **Monitor.** Prioritize **Need Input**, **Need Approval** and failures. Show active tasks, assigned workers, progress, wait reasons, elapsed time, recent events and the last sync time. Offer opt-in alerts for requests, failures and completion on supported browsers. Use generic lock-screen text and open the matching item after authentication.
+- [ ] **Control.** Support replies to input requests, **Add Context**, **Steer**, **Pause**, **Resume**, **Retry**, **Cancel** and **Kill** for eligible tasks or workers. Show the exact recipients and effects before sending. Apply the same review and stop-confirmation rules as on desktop. Explain unavailable actions.
+- [ ] **Decide.** Show the exact pending request, worker, action, scope and consequences before **Approve** or **Reject**. Require fresh authentication for approvals and kills. If details cannot be reviewed safely on the phone, leave the request pending for desktop. Keep account setup, permission changes, deletion of worktrees and publication on desktop.
+- [ ] **Recover.** On disconnect, mark the last snapshot stale and disable commands. Never queue offline actions. After reconnect, fetch current state and reconcile outstanding receipts before allowing another submission. A lost response stays **Unconfirmed** until the runtime verifies it.
+
 ### Supervision and recovery
 - [x] Keep incomplete IPC reads and slow response writes off the scheduling thread. Bound concurrency and frame size. Test independent progress and recovery when replies go unread.
 - [x] Track runtime heartbeat, Codex process health and last CLI event separately. Warn after the configured idle interval. Silence alone must never trigger termination or a retry.
@@ -526,7 +633,15 @@ Keep the initial architecture small and modular:
 - Agent adapters: normalize backend events and route responses to the correct session. Prefer native protocols or structured streams. Use a PTY only for backends that require terminal interaction.
 - Storage: persistent local state, configuration loading, and history export/sync.
 
-A per-flavor process owns task execution. The client exchanges JSON over a local AF_UNIX socket, using uds_windows on Windows. The initial event journal is stored in a private, atomically replaced JSON file and replayed on startup. Only the runtime writes this journal. Journal v3 checks the committed event count, CRC32 of the event array and ordered event IDs, and names the build that wrote it. It reads valid v1 and v2 history and upgrades on the next write. Raise the version for every change of a saved event. The runtime reserves a slot between approval intent and confirmation. A missing confirmation leaves an interrupted mock session for manual review. No uncommitted staging file is replayed.
+A per-flavor process owns task execution. The client exchanges JSON over a local AF_UNIX socket, using uds_windows on Windows. The initial event journal is stored in a private, atomically replaced JSON file and replayed on startup. Only the runtime writes this journal. Journal v4 saves each worker context over 128 bytes once, under its SHA-256, and checks it when loading. It also checks the committed event count, CRC32 of the event array and ordered event IDs, and names the build that wrote it. It reads valid v1 to v3 history and upgrades on the next write. Raise the version for every change of a saved event. The runtime reserves a slot between approval intent and confirmation. A missing confirmation leaves an interrupted mock session for manual review. No uncommitted staging file is replayed.
+
+### Remote access architecture
+
+The browser connects to a dedicated HTTPS service on the host. The service exposes only permitted views and actions through the existing runtime. Keep the local IPC socket private. The runtime remains the sole writer. Neither the browser nor `mandoor-coordinator` holds provider credentials or needs direct access to a repository.
+
+- [ ] Bind only to the selected private interface. Enforce authenticated sessions, expiry, revocation, origin checks, request forgery protection and rate limits. Validate device, flavor, project and action on every request. Keep pairing secrets out of logs. Follow OWASP guidance for [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
+- [ ] Bind each command to a unique ID, its target, the expected task or request version and an expiry. Recheck the exact action at execution. A simultaneous desktop and phone response can resolve the request only once. Record device, action, time and outcome locally without message bodies or secrets. See [OWASP transaction authorization](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html).
+- [ ] Send only the fields needed for each screen. Exclude raw journals, provider streams, private checkpoints and file contents by default. Never expose a shell, arbitrary filesystem access or a generic IPC proxy. Turning remote access off leaves local tasks running.
 
 ### Internationalization (i18n)
 
@@ -551,6 +666,35 @@ Resolve overridable fields from coordinator defaults, then project defaults, pro
 
 Writing workers in Git projects use separate worktrees by default. Use one writer at a time when worktrees are unavailable. The runtime owns their creation, integration and removal. Read-only workers need no worktree unless they must run checks on a specific revision.
 
+### Coordinator repository layout
+
+Keep the existing root files and flat role discovery. Add optional resources to the starter repository as the loader gains support for them.
+
+```text
+mandoor-coordinator/
+├── coordinator.yaml
+├── agent.md
+├── rules.md
+├── SDLC.md
+├── ORCHESTRATION.md
+├── worker/          # Role instructions, one Markdown file per ID
+├── skills/          # Group reusable instructions by domain
+│   ├── mobile/
+│   ├── frontend/
+│   ├── backend/
+│   ├── desktop/
+│   ├── database/
+│   └── testing/
+├── workflows/       # YAML presets with work items and dependencies
+├── templates/       # Brief, decision and handoff templates
+├── checklists/      # Evidence required for each kind of work
+├── policies/        # Declarative restrictions
+└── tests/           # Synthetic projects, briefs and expected plans
+```
+
+- [ ] Extend the versioned manifest with references to these resources. Resolve stable IDs and paths inside the coordinator root. Reject duplicate IDs, missing references, cycles, unsupported versions and paths that escape the root. Load existing v1 configurations unchanged. Recheck definitions and module evidence at launch. A change invalidates the review. Pin the reviewed definitions for running tasks.
+- [ ] Provide a local **Validate coordinator** check and a **Simulate workflow** preview using the same loader and planning rules as the app. Show selected roles, skills, dependencies, parallel groups, checks and permission conflicts without calling a provider, starting workers, executing repository code or writing to either checkout.
+
 ## 5. User interface
 
 - Simple, compact, desktop-first UI using GPUI.
@@ -570,6 +714,8 @@ Writing workers in Git projects use separate worktrees by default. Use one write
 ### New Task
 
 Place a single-choice segmented control **Ask | Plan | Task** above one shared prompt. Keep the project and draft when switching modes. Show a short description and a primary action matching the selected mode.
+
+In **Plan** and **Task**, offer a workflow preset and **Simulate workflow**. Let the user inspect module evidence, edit worker and skill selections and see each context budget. In **Task**, show the effective autonomy level and required approvals before **Start task**.
 
 | Mode | Result | Primary action |
 | --- | --- | --- |
@@ -711,6 +857,10 @@ Below **Tasks**, group **Projects**, **Sessions**, **Coordinator**, **Agents**, 
 
 In **Projects → Edit → Max Workers**, show current usage, queued count, and the inherited default. Warn when lowering the limit below current usage. Show the same capacity in the task creation review.
 
+### Mobile web dashboard
+
+Use the shared [en-US catalog](#internationalization-i18n). Open on **Needs attention** with a project filter, then show **Running** and **Recent**. Tap a task for a compact timeline and worker actions. Display the host, flavor, connection status and last update. Keep **Kill** away from routine controls. Support touch, keyboard and screen readers at phone widths.
+
 ### Settings → Updates
 
 Show the installed version and **Check for Updates**. When a newer compatible release is available, mark **Settings** in the sidebar and show the target version, release notes, **Update Now**, and **Later**. Choosing **Later** leaves the update available in Settings. Show progress during checks and installation, disable duplicate actions, and distinguish an up-to-date result from a failed check with **Retry**.
@@ -721,6 +871,7 @@ Show the installed version and **Check for Updates**. When a newer compatible re
 2. **Workers** lists inherited, customized, and local roles with their enabled state and agent/model assignments. Provide **Add Worker**, **Customize**, **Duplicate**, **Reset to inherited**, and **Remove** where applicable. Removing a local role shows affected assignments first. Disabling an inherited role hides it only in this project.
 3. **Capabilities** shows the selected worker's effective capabilities, their source, and why a setting is unavailable. For operations the adapter can enforce, allow a project or worker to require approval or deny the operation. Block launch if a required restriction cannot be enforced.
 4. **Preview** shows the exact resolved instructions, references, agent, model, and restrictions before saving or starting a task. Task creation offers only enabled roles belonging to the selected project.
+5. **Project intelligence** lists detected technologies and their sources per module. Allow refresh and corrections. Show the project autonomy limit, enabled skills and per-worker context budgets alongside the applicable settings.
 
 In **Workers**, offer **Add specialization** with a searchable parent combobox. Use toggles to enable roles per project. Show which instructions come from each level in **Preview**. Store local specializations, agent and model choices only in that project's settings.
 
@@ -792,6 +943,17 @@ Apply KISS, YAGNI, DRY, SOLID, separation of concerns, and least privilege pragm
 
 ## 7. Proposed implementation sequence
 
+### Coordinator roadmap
+
+This track can start alongside adapter work. The first milestone needs no live provider.
+
+| Priority | Owner | Deliverable |
+| --- | --- | --- |
+| P0 | `mandoor-coordinator` | Starter worker specializations, skill library, ten workflow presets and synthetic test cases in the [repository layout](#coordinator-repository-layout). |
+| P0 | Mandoor | Load and validate coordinator resources, preview an editable plan and pass [coordinator tests 1–3](#coordinator-acceptance) offline. |
+| P1 | Mandoor | Project intelligence, context management, [agent communication](#agent-communication) and [autonomy levels](#autonomy-levels). |
+| P2 | Mandoor | [Worker performance evaluation and token and cost optimization](#worker-performance-and-cost) using comparable runs. |
+
 ### Phase 1 — Foundation
 - [ ] Establish the [en-US catalog and message lookup](#internationalization-i18n) now. Migrate shared controls, status labels and preflight checks first. Move the remaining text feature by feature as part of development, including the status icon menu, timeline and CLI.
 - [ ] Check the catalog in CI for duplicate keys, missing messages and mismatched arguments. Check new UI changes for hardcoded display text during review.
@@ -804,8 +966,9 @@ Apply KISS, YAGNI, DRY, SOLID, separation of concerns, and least privilege pragm
 - [ ] Verify status icon appearance, open, close and quit behavior in both flavors on each native desktop, including Linux without a tray host.
 - [x] Keep the runtime and reported results through a failed journal write. Stop only the worker whose step cannot be recorded.
 - [x] Version the local protocol and the journal. Keep sample journals of earlier builds in the tests.
-- [ ] **Proposed.** Save each worker context once and refer to it by hash. In a measurement with four workers per task and 15 KB of instructions, 500 tasks made a 33.5 MB journal and the same amount of data for the window after every change. Measure again before choosing compaction or a database.
-- [ ] **Proposed.** Write a log with times and a size limit, record panics, and filter well-known key formats at one point before adapter output reaches the journal.
+- [x] Save each worker context once and refer to it by hash. With four workers per task and 15 KB of instructions, the journal for 500 tasks fell from 33.5 to 2.7 MB and one save from 47 to 29 ms.
+- [ ] **Proposed.** Send the window only what changed. It still receives every context in full, 32.3 MB for the same 500 tasks. Measure again before choosing compaction or a database.
+- [x] Write a log with times and a size limit, record panics, and filter well-known key formats at one point before adapter output reaches the journal. The size is only checked when a runtime starts. Errors of the window itself are not in this log yet.
 - [x] Simulate sudden power loss with the mock adapter. Restore durable checkpoints and test incomplete writes, pending approvals, queue order and duplicate prevention.
 - [x] Set up dev and prod identities, separate data directories and runtime endpoints, and package the chosen face-and-door icon pair with the first build.
 - [ ] Enforce tag and version matching, Developer ID signing, Apple notarization, stapling, and Gatekeeper checks before the first macOS release.
@@ -827,7 +990,8 @@ Apply KISS, YAGNI, DRY, SOLID, separation of concerns, and least privilege pragm
 
 **Claude Code and Hermes Agent share the highest priority for new integrations.** Start both alongside ongoing Codex work. Defer Cursor and other new adapters until both priority integrations have been tested.
 
-- [ ] **Proposed, before any live Claude Code prompt.** Define one adapter contract with neutral events for sessions, messages, requests, tool use and file changes, and capabilities per adapter instead of checks for the mock or Codex by name. Run one shared test suite against every adapter.
+- [x] Declare the abilities of each adapter in `src/adapter.rs`. The engine asks for an ability, and a new adapter starts with everything switched off. One test asks the same questions of every adapter, and another refuses name comparisons in the shared code.
+- [ ] **Proposed, before any live Claude Code prompt.** Add neutral events for requests, tool use and file changes. External adapters only report sessions, messages, usage and their end today. Then run one shared suite of recorded streams against every external adapter. The setup, accounts and review screens still name Codex.
 - [x] Build **Project Memory** for new tasks. Save confirmed notes locally, retrieve relevant ones across restarts and flag changed references before use.
 - [x] Add the conditional **Product Owner interview** to Plan and Task for marked gaps. Reuse confirmed decisions.
 - [x] **Proposed Prepare workflow.** Extend the mock review with editable criteria, owners and checks. Validate a direct Task and a draft carried over from Plan using the same rules.
@@ -866,6 +1030,7 @@ This phase covers parallel orchestration and dynamic handoff between agents. Com
 - [ ] **Live Task Steering across workers.** Add coordinator routing, selected and task-wide updates, checkpoint continuation and reviewed replanning. Run the [steering scenarios](#live-task-steering-acceptance) on the mock before testing mixed agents.
 - [x] **Worker selection.** Resolve configured [worker specializations](#worker-specializations), suggest a role per work item and verify user overrides, delegation and handoff with the mock agent.
   - [x] Verify [Godot role selection](#game-development) in a project with separate game and backend modules.
+- [ ] **Starter coordinator specializations.** Verify the [P0 coordinator definitions](#coordinator-roadmap) in a Flutter and Go project. Test the preset and specialist assignments separately from the app's existing role selection support.
 - [ ] **Kill and restart.** Extend the Phase 2 kill to parallel work. Keep the killed worktree apart, hold only its dependents, stop merges safely and add **Restart with corrections** and **May be off track**. Complete this before Step 6.
 - [ ] **Step 6, real Task execution.** Prioritize Claude Code and Hermes Agent. Continue Codex verification independently. Enable **Task** for each adapter once it passes the Phase 2 checks for writes, approvals, kill and recovery. Start with two writers in separate worktrees in a disposable project.
 - [ ] **Step 7, mixed agents.** Run Claude Code and Hermes Agent together on one task first. Extend coverage to Codex, multiple instances of the same role and workers across projects. Enable native subagents per adapter after verification.
@@ -901,7 +1066,7 @@ This phase depends on no later work and can run on the mock at any time.
 
 ### Phase 6 — UX polish
 
-Do this last, once the features in the earlier phases have settled, so each form is tidied once. Until then, fix only UX problems that block use. This phase changes layout and controls, not behavior.
+Polish the desktop UI once the features in Phases 1–5 have settled, so each form is tidied once. Until then, fix only UX problems that block use. Keep behavior unchanged while refining the layout and controls.
 
 - [ ] List every form and dialog, including New Task, Edit assignments, Projects, Workers, Agents, Memory, Settings and request replies. Note where each one departs from **Form controls**.
 - [ ] Move them all to one shared form layout with the same labels, spacing, field widths, errors and button placement.
@@ -909,10 +1074,17 @@ Do this last, once the features in the earlier phases have settled, so each form
 - [ ] Add scrolling and a drag handle for height to every long text field, starting with the task prompt. These fields currently open at a fixed three rows.
 - [ ] Check every form at the minimum window size, in both palettes and with the keyboard only.
 
+### Phase 7 — Remote access and mobile web dashboard
+
+**Low priority.** Defer [remote access](#remote-access-from-a-phone) and the [mobile web dashboard](#mobile-web-dashboard) until after Phase 6. Remote features and their acceptance tests do not block desktop releases or coordinator work.
+
+- [ ] First deliver pairing, revocation and a read-only web dashboard for active tasks. Test from a phone on the same network and over a private VPN with the desktop UI closed.
+- [ ] Add control and approval permissions separately. Run the [remote access tests](#remote-access-acceptance) with the mock before exposing each verified adapter action. Then test optional alerts with a locked phone.
+
 ### Later candidates
 
 - P1: desktop notifications, usage monitoring and user-initiated retry where supported.
-- P2: task templates and scheduling.
+- P2: personal task templates and scheduling. Shared workflow presets are part of the P0 coordinator work.
 
 ## 8. Acceptance criteria
 
@@ -981,6 +1153,24 @@ Do this last, once the features in the earlier phases have settled, so each form
 - Paste a 200-line task into New Task at the minimum window size. The prompt scrolls to its first and last line, its height can be dragged larger and smaller, and the primary action stays reachable. Resizing keeps the text, cursor and attachments. Repeat with another long text field.
 - Launch dev and prod in both light and dark system modes. With a form draft open, switch the system appearance in both directions. Verify that all open windows update without a restart, the draft and selection survive, and Dashboard labels and status badges remain readable.
 
+### Coordinator acceptance
+
+Use synthetic projects and the mock adapter. Run cases 1–3 for P0, 4–5 for P1 and 6 for P2. Keep plan simulation separate from the execution test.
+
+1. **Validate.** Load the original 12-role coordinator and a custom one without presets. Validate every new preset and its role, skill, template, policy and checklist references. Reject a missing parent, duplicate skill, dependency cycle and an escaping path with the file and item identified. A failed update keeps the last valid selection.
+2. **Simulate.** Request “Add login to a Flutter app with a Go backend.” Expect assignments for Product Analyst to define success and failure cases, Architect to identify the modules and API Designer to specify the contract. After the contract, Flutter Developer, Go Developer and test design can run together. Preview integration followed by independent Flutter review, Go review and integration tests on the combined revision, then final verification and the user's release decision if requested. Confirm the preview creates no session or worktree and makes no provider call.
+3. **Execute on the mock.** Limit the project to two slots and verify dependency order, capacity and distinct authors and reviewers. Reject self-approval and stale evidence after a contract change. A one-file fix should avoid the full feature team. A Research run should leave the checkout unchanged.
+4. **Check context.** Compare a Flutter module using Riverpod, a Dart-only package and a Go API. Verify each suggestion cites the correct file, each skill appears once and unrelated context stays out. Change a manifest or skill after review and require a new review. Exceed one worker's budget and verify required constraints survive summarization.
+5. **Check coordination.** Restart with a pending `QUESTION` and a delivered `CONTRACT`. Reject duplicate and misdirected replies. Escalate a blocker without halting unrelated items. Test all five autonomy levels against a denied write, an approval request and an exhausted correction budget.
+6. **Measure.** Count a retry and a handoff once per attempt. Hide pricing for one model and verify missing cost is visible, never treated as zero. Compare quality and token use for the same brief with and without duplicate context.
+
+### Remote access acceptance
+
+- Pair a phone for one dev project. Refuse an expired or reused code. Verify the phone cannot see another project or the prod runtime. With the desktop window closed, follow a mock task, receive a generic alert and open its pending request. **View only** cannot issue commands even if a client submits one directly.
+- Grant **Control**. Send a correction to one worker, pause and resume it, then confirm a kill. Verify the desktop and phone show the same recipients, checkpoints and outcome. Confirm **Control** alone cannot approve a request.
+- Grant **Approvals**. Answer the same request on both devices, drop one response and restart the runtime. Verify one recorded decision and no automatic resend. Change the requested action after preview and verify the old approval is refused.
+- Disconnect the phone, put the host to sleep and reconnect after wake. Verify stale state is labeled, offline taps cause no changes and the latest snapshot replaces the old one. Revoke the phone during an active session and verify reads, commands and alerts stop while local execution continues.
+
 ### Internationalization acceptance
 
 - Launch both flavors with a non-English system language. Verify the bundled UI and accessible names use US English offline. Switch the system clock between 12 and 24 hours and check the timeline.
@@ -1042,7 +1232,8 @@ In a separate run, have the API worker report that it needs a new query helper. 
 - Whether global and project worker limits need to account for CPU, memory and provider rate limits.
 - Minimum supported OS versions and distribution channels.
 - Which model discovery mechanisms each adapter supports and which integrations follow Claude Code and Hermes Agent.
-- Future coordinator schema migrations and optional workflow extensions.
+- How to version coordinator resources and migrate manifests as the skill and workflow catalogs grow.
+- How to provision trusted HTTPS for the private dashboard and which mobile browsers support alerts when closed. Evaluate an optional relay separately if private network access proves impractical.
 - Whether account switching stays manual or may follow a user-defined order, how each CLI isolates sign-ins, and what each provider's terms allow for multiple accounts.
 - Whether `@` should offer files ignored by Git, and how adapters without image support should handle images.
 - Journal compaction and background process supervision for external agents.
@@ -1059,6 +1250,16 @@ In a separate run, have the API worker report that it needs a new query helper. 
 - Do not implement speculative future features solely because they appear as open decisions.
 
 ### Changelog
+
+- 2027-01-02 — v0.81 defers remote access and the mobile web dashboard to Phase 7, after desktop UX polish.
+
+- 2027-01-02 — v0.80 plans starter roles, skills, workflow presets and offline coordinator tests, followed by project analysis, worker communication, autonomy and cost reporting. It also adds a roadmap for monitoring and controlling tasks from a paired phone.
+
+- 2027-01-02 — v0.79 lets the engine ask what an adapter can do instead of comparing its name.
+
+- 2027-01-02 — v0.78 gives the runtime log times, a size limit and panics, and removes well-known key formats from it and from agent answers.
+
+- 2027-01-02 — v0.77 saves each long worker context once in the journal (version 4) and fixes the Clippy failure on Linux and Windows.
 
 - 2027-01-02 — v0.76 plans a shared message catalog from Phase 1, with US English (`en-US`) as the only language for now.
 

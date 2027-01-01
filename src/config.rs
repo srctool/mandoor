@@ -539,6 +539,7 @@ pub struct Resolved {
     pub agent: String,
     pub adapter: String,
     pub model: String,
+    #[serde(with = "crate::texts")]
     pub context: String,
     pub writes: Policy,
     #[serde(default)]

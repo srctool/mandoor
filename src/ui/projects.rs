@@ -52,7 +52,7 @@ pub(super) fn history_error(error: &str, cx: &App) -> Div {
         ))
 }
 pub(super) fn effective(r: &Resolved, cx: &Ctx) -> Div {
-    let caps = mandoor::mock::capabilities(&r.adapter);
+    let caps = r.can();
     let features = |available: bool| {
         caps.features()
             .into_iter()

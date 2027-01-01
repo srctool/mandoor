@@ -1,10 +1,7 @@
 //! Context and corrections for workers that are already running. An update is
 //! saved before it is sent, goes only to the sessions the user reviewed, and
 //! is never sent twice. It approves nothing and answers no request.
-use crate::{
-    config::{self, MOCK},
-    engine::*,
-};
+use crate::{config, engine::*};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -99,7 +96,7 @@ pub struct Hold {
 
 impl Worker {
     pub fn can_pause(&self) -> bool {
-        self.config.adapter == MOCK
+        self.config.can().pause
             && self.hold.is_none()
             && self.killed.is_none()
             && !self.status().terminal()
@@ -111,7 +108,7 @@ impl Worker {
     }
     /// Still has work ahead that an update could change.
     pub fn can_steer(&self) -> bool {
-        self.config.adapter == MOCK
+        self.config.can().steer
             && self.killed.is_none()
             && self.review.is_none()
             && !self.status().terminal()
@@ -257,7 +254,7 @@ impl State {
             );
             let w = self.worker(*id)?;
             ensure!(
-                w.config.adapter == MOCK,
+                w.config.can().steer,
                 "{} #{id} cannot receive updates while it runs. {} has no live input, so nothing was sent",
                 w.config.name,
                 crate::providers::label(&w.config.adapter)
@@ -452,7 +449,7 @@ impl Engine {
             );
             let w = self.state.worker(id)?;
             ensure!(
-                w.config.adapter == MOCK,
+                w.config.can().pause,
                 "{} cannot pause. Cancel or kill it instead",
                 crate::providers::label(&w.config.adapter)
             );

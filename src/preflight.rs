@@ -83,7 +83,7 @@ impl Report {
     }
     /// A prompt would leave Mandoor.
     pub fn external(&self) -> bool {
-        self.configs.iter().any(|c| c.adapter != MOCK)
+        self.configs.iter().any(|c| !c.can().simulated)
     }
     pub fn uses(&self, adapter: &str) -> bool {
         self.configs.iter().any(|r| r.adapter == adapter)
@@ -386,7 +386,7 @@ pub(crate) fn run(
     let writers = report
         .configs
         .iter()
-        .filter(|r| r.adapter != MOCK && r.writes != Policy::Deny)
+        .filter(|r| !r.can().edits && r.writes != Policy::Deny)
         .count();
     if writers == 0 && edits == 0 {
         report.add(
@@ -508,7 +508,7 @@ pub(crate) fn check_attachments(paths: &Paths, draft: &Draft, configs: &[Resolve
     crate::attachments::verify(paths, &draft.attachments)?;
     for config in configs {
         ensure!(
-            draft.attachments.is_empty() || crate::mock::capabilities(&config.adapter).attachments,
+            draft.attachments.is_empty() || config.can().attachments,
             "{} cannot receive attachments yet. Remove them or use @ for project files",
             config.agent
         );
@@ -527,7 +527,7 @@ pub(crate) fn verify(config: &Resolved, mode: RunMode, scenario: Scenario) -> Re
             provider.label()
         );
     }
-    crate::mock::capabilities(&config.adapter).verify_policy(config.writes)?;
+    config.can().verify_policy(config.writes)?;
     match config.adapter.as_str() {
         MOCK => {
             ensure!(

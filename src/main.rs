@@ -34,7 +34,13 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Some("--runtime") => runtime::serve(paths)?,
+        Some("--runtime") => {
+            mandoor::logs::record_panics();
+            if let Err(err) = runtime::serve(paths) {
+                mandoor::logs::note(format_args!("The runtime stopped: {err:#}"));
+                std::process::exit(1);
+            }
+        }
         Some("--merge-check") => {
             let mut ids = std::env::args().skip(2);
             let mut next = || {

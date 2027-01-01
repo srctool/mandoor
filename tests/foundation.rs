@@ -1536,7 +1536,7 @@ fn missing_references_are_listed_without_touching_running_sessions() {
 }
 #[test]
 fn native_features_are_unavailable_without_adapter_support() {
-    use mandoor::mock::capabilities;
+    use mandoor::adapter::capabilities;
     for adapter in [MOCK, CODEX, "unavailable"] {
         let features = capabilities(adapter);
         assert!(!features.native_worktrees && !features.session_fork && !features.subagents);
