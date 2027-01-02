@@ -4,9 +4,9 @@ use mandoor::paths::{APP_ID, NAME, PRODUCTION};
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
-    /// Only offered where sounds can play.
-    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
     Mute,
+    #[cfg(target_os = "linux")]
+    RefreshMute(bool),
     Open,
     Quit,
 }
@@ -44,7 +44,7 @@ fn pixels() -> anyhow::Result<Vec<u8>> {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 thread_local! {
     /// Menus belong to the main thread, where the whole UI runs.
     static MUTE: std::cell::RefCell<Option<tray_icon::menu::CheckMenuItem>> =
@@ -52,19 +52,19 @@ thread_local! {
 }
 /// The saved choice decides, not the click.
 pub(super) fn show_muted(muted: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     MUTE.with_borrow(|item| {
         if let Some(item) = item {
             item.set_checked(muted);
         }
     });
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     let _ = muted;
 }
 pub(super) fn shows_muted() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     return MUTE.with_borrow(|item| item.as_ref().is_some_and(|item| item.is_checked()));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     false
 }
 
@@ -76,15 +76,9 @@ pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<tray_icon::Tra
     };
     let open = MenuItem::new(format!("Open {NAME}"), true, None);
     let quit = MenuItem::new(format!("Quit {NAME} UI"), true, None);
-    #[cfg(not(target_os = "macos"))]
-    let menu = Menu::with_items(&[&open, &quit])?;
-    #[cfg(target_os = "macos")]
     let mute = tray_icon::menu::CheckMenuItem::new("Mute sounds", true, false, None);
-    #[cfg(target_os = "macos")]
     let menu = Menu::with_items(&[&open, &mute, &quit])?;
-    #[cfg(target_os = "macos")]
     let mute_id = mute.id().clone();
-    #[cfg(target_os = "macos")]
     MUTE.set(Some(mute));
     let open_id = open.id().clone();
     let quit_id = quit.id().clone();
@@ -101,7 +95,6 @@ pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<tray_icon::Tra
         } else if event.id == quit_id {
             let _ = tx.try_send(Action::Quit);
         }
-        #[cfg(target_os = "macos")]
         if event.id == mute_id {
             let _ = tx.try_send(Action::Mute);
         }
@@ -113,6 +106,7 @@ pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<tray_icon::Tra
 pub(super) struct Indicator {
     tx: Sender<Action>,
     icon: ksni::Icon,
+    pub(super) muted: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -130,7 +124,7 @@ impl ksni::Tray for Indicator {
         let _ = self.tx.try_send(Action::Open);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        [
+        let mut items: Vec<_> = [
             (format!("Open {NAME}"), Action::Open),
             (format!("Quit {NAME} UI"), Action::Quit),
         ]
@@ -145,7 +139,20 @@ impl ksni::Tray for Indicator {
             }
             .into()
         })
-        .collect()
+        .collect();
+        items.insert(
+            1,
+            ksni::menu::CheckmarkItem {
+                label: "Mute sounds".into(),
+                checked: self.muted,
+                activate: Box::new(|item: &mut Self| {
+                    let _ = item.tx.try_send(Action::Mute);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items
     }
 }
 
@@ -161,5 +168,11 @@ pub(super) async fn install(tx: Sender<Action>) -> anyhow::Result<ksni::Handle<I
         height: SIZE as i32,
         data,
     };
-    Ok(Indicator { tx, icon }.spawn().await?)
+    Ok(Indicator {
+        tx,
+        icon,
+        muted: false,
+    }
+    .spawn()
+    .await?)
 }

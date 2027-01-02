@@ -54,7 +54,7 @@ fn version(paths: &Paths) -> u64 {
 }
 
 /// Written by real runtimes of earlier commits: the first release of the
-/// coordinator, and the last ones before journal versions 3 and 4.
+/// coordinator, and the last ones before journal versions 3 through 9.
 #[test]
 fn journals_of_earlier_builds_open_and_upgrade_on_the_next_save() {
     use Status::*;
@@ -77,6 +77,56 @@ fn journals_of_earlier_builds_open_and_upgrade_on_the_next_save() {
         (
             "v3",
             89,
+            BTreeMap::from([
+                ("Completed", 8),
+                ("Cancelled", 5),
+                ("Failed", 1),
+                ("WaitingInput", 1),
+            ]),
+        ),
+        (
+            "v4",
+            90,
+            BTreeMap::from([
+                ("Completed", 8),
+                ("Cancelled", 5),
+                ("Failed", 1),
+                ("WaitingInput", 1),
+            ]),
+        ),
+        (
+            "v5",
+            91,
+            BTreeMap::from([
+                ("Completed", 8),
+                ("Cancelled", 5),
+                ("Failed", 1),
+                ("WaitingInput", 1),
+            ]),
+        ),
+        (
+            "v6",
+            92,
+            BTreeMap::from([
+                ("Completed", 8),
+                ("Cancelled", 5),
+                ("Failed", 1),
+                ("WaitingInput", 1),
+            ]),
+        ),
+        (
+            "v7",
+            93,
+            BTreeMap::from([
+                ("Completed", 8),
+                ("Cancelled", 5),
+                ("Failed", 1),
+                ("WaitingInput", 1),
+            ]),
+        ),
+        (
+            "v8",
+            94,
             BTreeMap::from([
                 ("Completed", 8),
                 ("Cancelled", 5),

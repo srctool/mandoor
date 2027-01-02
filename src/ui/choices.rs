@@ -113,7 +113,7 @@ impl Ui {
         // Positions changed, so the lists must be rebuilt.
         self.pickers
             .retain(|field, _| !matches!(field, Field::Waits(_)));
-        for key in ["agent", "model", "extra", "scope"] {
+        for key in ["agent", "model", "extra", "scope", "resources", "planned"] {
             self.fields.remove(&format!("{key}{index}"));
             for k in index..self.work.len() {
                 if let Some(next) = self.fields.remove(&format!("{key}{}", k + 1)) {
@@ -363,13 +363,23 @@ impl Ui {
                 },
             ));
         }
-        col()
-            .gap_1()
-            .child(hint(
-                format!("{} · {} selected", field.label(), selected.len()),
-                cx,
-            ))
-            .child(controls)
+        let focus = field == Field::Roles && self.focus_input.as_deref() == Some("roles");
+        if focus {
+            self.focus_input = None;
+            let state = picker.state.clone();
+            window.defer(cx, move |w, cx| state.update(cx, |s, cx| s.focus(w, cx)));
+        }
+        review::reveal(
+            col()
+                .gap_1()
+                .child(hint(
+                    format!("{} · {} selected", field.label(), selected.len()),
+                    cx,
+                ))
+                .child(controls),
+            focus,
+            &self.editor_scroll,
+        )
     }
 }
 

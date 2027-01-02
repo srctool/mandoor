@@ -2,20 +2,6 @@ use super::choices::Field as ChoiceField;
 use super::{tasks::optional, *};
 use gpui::component::switch::Switch;
 
-fn set_enabled(project: &mut Project, id: &str, enabled: bool) {
-    if let Some(local) = id.strip_prefix("local:") {
-        let Some(role) = project.local.get_mut(local) else {
-            return;
-        };
-        role.settings.disabled = !enabled;
-    } else {
-        project.overrides.entry(id.to_owned()).or_default().disabled = !enabled;
-    }
-    if !enabled {
-        project.defaults.retain(|role| role != id);
-    }
-}
-
 fn policy(value: Policy, role: bool, cx: &Ctx) -> Div {
     let mut controls = row().flex_wrap().child(hint("Write policy", cx));
     for mode in [Policy::Allow, Policy::Ask, Policy::Deny] {
@@ -123,6 +109,7 @@ pub(super) fn effective(r: &Resolved, cx: &Ctx) -> Div {
     panel
         .child(hint(format!("Unavailable   {}", features(false)), cx))
         .child(heading("Resolved instructions and references"))
+        .child(hint(r.context_usage(), cx))
         .child(div().text_size(px(12.)).child(r.context.clone()))
 }
 impl Ui {
@@ -155,9 +142,32 @@ impl Ui {
                                 let id = p.id;
                                 move |ui, _| ui.open_memory(id, None)
                             }))
+                            .child(button(
+                                format!("follow-ups-{}", p.id),
+                                "Follow-ups",
+                                false,
+                                cx,
+                                {
+                                    let id = p.id;
+                                    move |ui, _| ui.open_follow_ups(id, None)
+                                },
+                            ))
                             .child(goto("Edit", Page::Project(p.id), cx)),
                     )
                     .child(hint(p.root.display().to_string(), cx))
+                    .child(button(
+                        format!("check-project-{}", p.id),
+                        "Check project",
+                        false,
+                        cx,
+                        {
+                            let id = p.id;
+                            move |ui, cx| {
+                                ui.go(Page::Project(id));
+                                ui.inspect_project(cx);
+                            }
+                        },
+                    ))
                     .when_some(self.history.get(&p.id), |card, error| {
                         card.child(history_error(error, cx))
                     })
@@ -191,6 +201,11 @@ impl Ui {
             .context("Enter a positive number of seconds or leave the simulation timeout blank")?;
         p.agent = optional(self.val("agent", cx));
         p.model = optional(self.val("model", cx));
+        p.token_budget = optional(self.val("default-tokens", cx))
+            .map(|s| s.parse())
+            .transpose()
+            .context("Enter the token budget as a positive number or leave it blank")?;
+        mandoor::budget::check(p.token_budget)?;
         p.history = optional(self.val("history", cx)).map(Into::into);
         p.check = optional(self.val("check", cx));
         p.history_commit &= p.history.is_some();
@@ -205,11 +220,12 @@ impl Ui {
             .unwrap_or_default();
         self.role = Some(id);
         self.role_draft = settings;
+        self.role_name = None;
         self.pickers.remove(&ChoiceField::WorkerFiles);
         self.fields.retain(|k, _| !k.starts_with("role-"));
         self.error = None;
     }
-    fn apply_role(&self, cx: &App) -> Result<(Project, String)> {
+    pub(super) fn apply_role(&self, cx: &App) -> Result<(Project, String)> {
         let mut p = self.project_inputs(cx)?;
         let mut id = self.role.clone().context("Select a worker")?;
         let mut settings = self.role_draft.clone();
@@ -228,6 +244,7 @@ impl Ui {
             let name = self.val("role-name", cx);
             ensure!(!name.is_empty(), "Enter a role name");
             let special = Specialization {
+                requires: self.role_special.requires,
                 parent: optional(self.val("role-parent", cx)),
                 files: self
                     .val("role-files", cx)
@@ -289,7 +306,14 @@ impl Ui {
                 .map(|f| f.display().to_string())
                 .collect();
             form = form
-                .child(self.field("role-name", "Name", &name, false, window, cx))
+                .child(self.field(
+                    "role-name",
+                    "Name",
+                    self.role_name.clone().as_deref().unwrap_or(&name),
+                    false,
+                    window,
+                    cx,
+                ))
                 .child(
                     row()
                         .child(self.field(
@@ -338,7 +362,7 @@ impl Ui {
                     )),
             )
             .when_some(
-                self.account_choices(super::accounts::Target::Role, cx),
+                self.account_choices(super::accounts::Target::Role, window, cx),
                 |d, choices| d.child(choices),
             )
             .child(policy(draft.writes, true, cx))
@@ -363,6 +387,7 @@ impl Ui {
                         },
                     )),
             );
+        form = form.children(self.role_history(&id, cx));
         let preview = self.apply_role(cx).and_then(|(mut p, key)| {
             p.validate()?;
             p.resolve(
@@ -373,11 +398,77 @@ impl Ui {
                 },
             )
         });
+        let change = (self.apply_role(cx))
+            .map(|(next, key)| self.edit.role_change(&next, &c, &key))
+            .unwrap_or_default();
+        if !change.is_empty() {
+            form = form.child(
+                panel(cx)
+                    .child(heading("What this changes"))
+                    .children(change.into_iter().map(|(label, text)| {
+                        row()
+                            .items_start()
+                            .child(hint(label, cx).w(px(150.)).flex_shrink_0())
+                            .child(div().flex_1().min_w_0().whitespace_normal().child(text))
+                    }))
+                    .child(hint("Work that already started keeps its settings.", cx)),
+            );
+        }
         form = form.child(heading("Effective configuration"));
         match preview {
             Ok(r) => form.child(effective(&r.with_local_model(&self.view.provider_clis), cx)),
             Err(err) => form.child(hint(format!("Preview unavailable: {err:#}"), cx)),
         }
+    }
+    /// Who can work here, and who would fit. The user turns each one on.
+    fn staffing(&self, p: &Project, c: &Coordinator, cx: &Ctx) -> Div {
+        let ids = p.role_ids(c);
+        let on = p.enabled_roles(c).len();
+        let report = self.inspection.report.as_deref();
+        // What is typed now counts, before the project is saved.
+        let typed = Project {
+            name: self.val("name", cx),
+            context: self.val("context", cx),
+            ..p.clone()
+        };
+        let fits = typed.fitting_roles(c, report);
+        let note = |text: &'static str| hint(text, cx).whitespace_normal();
+        let mut body = panel(cx)
+            .child(heading("Workers"))
+            .child(format!("{on} of {} workers are on", ids.len()))
+            .when(on == 0, |d| {
+                d.child(
+                    note("A task needs at least one worker. Turn on the ones you need.")
+                        .text_color(cx.theme().warning),
+                )
+            })
+            .child(note(
+                "Workers that the coordinator adds later stay off until you turn them on.",
+            ));
+        if fits.is_empty() && on == 0 {
+            body = body.child(note(
+                "Describe the project under Project context, or check the project, to get suggestions.",
+            ));
+        }
+        if !fits.is_empty() {
+            body = body.child("Suggested for this project");
+        }
+        for fit in fits {
+            let role = fit.role.clone();
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .child(button(
+                        format!("staff-{}", fit.role),
+                        format!("Turn on {}", fit.name),
+                        false,
+                        cx,
+                        move |ui, _| ui.edit.enable(&role, true),
+                    ))
+                    .child(hint(fit.reason, cx).whitespace_normal()),
+            );
+        }
+        body
     }
     pub(super) fn project_form(&mut self, window: &mut Window, cx: &mut Ctx) -> Div {
         if let Some(role) = self.role.clone() {
@@ -408,6 +499,7 @@ impl Ui {
                 window,
                 cx,
             ))
+            .child(self.inspection_panel(&p,&c,cx))
             .child(
                 row()
                     .child(self.field(
@@ -420,11 +512,13 @@ impl Ui {
                     ))
                     .child(self.model_field(models::Slot::Project, p.model.as_deref().unwrap_or_default(), window,cx)),
             )
-            .when_some(self.account_choices(super::accounts::Target::Project,cx), |d,choices|d.child(choices))
+            .when_some(self.account_choices(super::accounts::Target::Project,window,cx), |d,choices|d.child(choices))
             .child(self.field("context", "Project context", &p.context, true, window, cx))
+            .child(self.staffing(&p, &c, cx))
             .child(self.picker(ChoiceField::SharedFiles, window, cx))
             .child(self.picker(ChoiceField::Platforms, window, cx))
             .child(policy(p.writes, false, cx))
+            .child(super::autonomy::limit(p.autonomy, cx))
             .child(self.field(
                 "mock-timeout",
                 "Simulation reply timeout · seconds, blank waits indefinitely",
@@ -434,6 +528,14 @@ impl Ui {
                 cx,
             ))
             .child(hint("Applies to new mock tasks. An unanswered request fails only that worker and never grants approval.", cx))
+            .child(self.field(
+                "default-tokens",
+                "Default token budget for new tasks (optional)",
+                &p.token_budget.map(|n| n.to_string()).unwrap_or_default(),
+                false,
+                window,
+                cx,
+            ))
             .child(self.field(
                 "check",
                 "Check after each merge (optional, such as cargo test)",
@@ -521,7 +623,10 @@ impl Ui {
                 )));
             }
         }
-        form = form.child(self.picker(ChoiceField::Defaults, window, cx));
+        form = form
+            .child(self.field("find-worker", "Find a worker", "", false, window, cx))
+            .child(self.picker(ChoiceField::Defaults, window, cx));
+        let wanted = self.val("find-worker", cx).trim().to_lowercase();
         let mut ids = p.role_ids(&c);
         ids.extend(p.overrides.keys().cloned());
         ids.extend(p.defaults.iter().cloned());
@@ -535,6 +640,12 @@ impl Ui {
                     WorkerSettings::default(),
                 )
             });
+            if !format!("{} {id}", role.name)
+                .to_lowercase()
+                .contains(&wanted)
+            {
+                continue;
+            }
             let local = id.starts_with("local:");
             let source = if local {
                 "Local"
@@ -588,7 +699,7 @@ impl Ui {
                     })
                     .accessibility_label(format!("Worker enabled for {accessible}"))
                     .on_change(cx.listener(move |ui, enabled: &bool, _, cx| {
-                        set_enabled(&mut ui.edit, &key, *enabled);
+                        ui.edit.enable(&key, *enabled);
                         cx.notify();
                     })),
             );
@@ -692,10 +803,22 @@ impl Ui {
             }
         }
         let mut actions = row()
-            .child(goto("Discard", Page::Projects, cx))
+            .child(goto(
+                if self.suspended.is_some() {
+                    "Discard and return to task"
+                } else {
+                    "Discard"
+                },
+                Page::Projects,
+                cx,
+            ))
             .child(button(
                 "save",
-                "Save project",
+                if self.suspended.is_some() {
+                    "Save and return to task"
+                } else {
+                    "Save project"
+                },
                 true,
                 cx,
                 |ui, cx| match ui.project_inputs(cx) {
@@ -703,10 +826,10 @@ impl Ui {
                     Err(err) => ui.error = Some(format!("{err:#}")),
                 },
             ));
-        if p.id != 0 {
+        if p.id != 0 && self.suspended.is_none() {
             actions=actions.child(pad()).child(button("remove","Unregister project",false,cx,move|ui,_|{
-            if ui.error.as_deref()==Some("Click Unregister project again to remove its settings and Project Memory. Files stay on disk."){ui.send(Cmd::Remove(p.id))}
-            else{ui.error=Some("Click Unregister project again to remove its settings and Project Memory. Files stay on disk.".into())}
+            if ui.error.as_deref()==Some("Click Unregister project again to remove settings, Project Memory and private drafts. Project files stay on disk."){ui.send(Cmd::Remove(p.id))}
+            else{ui.error=Some("Click Unregister project again to remove settings, Project Memory and private drafts. Project files stay on disk.".into())}
         }));
         }
         form.child(actions)
@@ -715,7 +838,7 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalRole, Project, set_enabled};
+    use super::{LocalRole, Project};
 
     #[test]
     fn disabling_a_worker_clears_only_its_default_and_keeps_settings() {
@@ -725,14 +848,14 @@ mod tests {
         };
         p.local.insert("qa".into(), LocalRole::default());
         p.overrides.entry("qa".into()).or_default().instructions = "Keep".into();
-        set_enabled(&mut p, "qa", false);
+        p.enable("qa", false);
         assert_eq!(p.defaults, ["local:qa"]);
         assert!(p.overrides["qa"].disabled);
         assert!(!p.local["qa"].settings.disabled);
-        set_enabled(&mut p, "local:qa", false);
+        p.enable("local:qa", false);
         let mut saved: Project = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
         assert!(saved.local["qa"].settings.disabled);
-        set_enabled(&mut saved, "qa", true);
+        saved.enable("qa", true);
         assert!(!saved.overrides["qa"].disabled);
         assert_eq!(saved.overrides["qa"].instructions, "Keep");
         assert!(saved.defaults.is_empty());

@@ -1,3 +1,5 @@
+#[path = "common/cli_fixture.rs"]
+mod cli_fixture;
 mod common;
 use common::*;
 use mandoor::{
@@ -1021,6 +1023,20 @@ fn preflight_reports_every_problem_and_blocks_launch() {
             "{name}: {failed:?}"
         );
     }
+    use mandoor::{config::AssignmentField, preflight::Repair};
+    for target in [
+        Repair::Worker(0, AssignmentField::Agent),
+        Repair::Worker(1, AssignmentField::Role),
+        Repair::Worker(2, AssignmentField::Agent),
+        Repair::Codex,
+    ] {
+        assert!(
+            bad.checks
+                .iter()
+                .any(|c| c.repair == Some(target) && c.outcome == Outcome::Failed),
+            "{target:?}"
+        );
+    }
     assert!(bad.checks.iter().any(|c| c.outcome == Outcome::Unverified));
     // A failed review also retires the earlier token.
     let stale = Action::LaunchReviewed(good.review_id.unwrap());
@@ -1122,6 +1138,11 @@ fn desktop_timeline_handoffs_and_revisions() {
 #[ignore = "requires a native display and a disposable repository"]
 fn desktop_checkpoint_handoff() {
     let (dir, paths, _runtime, root, project) = setup();
+    fs::write(
+        root.join("workers/writer.md"),
+        "# Writer\nExisting parser example",
+    )
+    .unwrap();
     let manifest = root.join("coordinator.yaml");
     let text = fs::read_to_string(&manifest).unwrap().replace(
         "agents: []",
@@ -1157,8 +1178,10 @@ fn desktop_checkpoint_handoff() {
     assert!(result.success(), "Handoff interaction failed");
     let workers: Vec<_> = state().workers.into_values().collect();
     // Two more ran for the updates, four for a rejected result and three for
-    // a changed plan.
-    assert_eq!(workers.len(), 13);
+    // a changed plan. Two share a token budget, one needs approval to start,
+    // one fails its check, four repeat that failure and two are killed after
+    // an approval.
+    assert_eq!(workers.len(), 23);
     assert!(
         workers[3]
             .config
@@ -1242,18 +1265,7 @@ fn fixture_cli(dir: &tempfile::TempDir) -> std::path::PathBuf {
     let exe = dir
         .path()
         .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
-    let status = Command::new("rustc")
-        .args([
-            "--edition=2024",
-            "--crate-name",
-            "codex",
-            "tests/fixtures/codex.rs",
-            "-o",
-        ])
-        .arg(&exe)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    cli_fixture::install("codex", &exe);
     exe
 }
 
@@ -1948,14 +1960,7 @@ fn provider_fixtures(dir: &tempfile::TempDir) -> mandoor::providers::Installatio
     use mandoor::providers::{Installation, Provider};
     let suffix = std::env::consts::EXE_SUFFIX;
     let binary = dir.path().join(format!("provider-fixture{suffix}"));
-    assert!(
-        Command::new("rustc")
-            .args(["--edition=2024", "tests/fixtures/providers.rs", "-o"])
-            .arg(&binary)
-            .status()
-            .unwrap()
-            .success()
-    );
+    cli_fixture::install("providers", &binary);
     Provider::ALL
         .into_iter()
         .map(|provider| {
@@ -2070,6 +2075,18 @@ fn provider_setup_is_explicit_private_and_never_dispatches_tasks() {
         assert!(status.exists());
         mode("off");
         assert!(!provider.signed_in(install).unwrap());
+        mode("signed-out");
+        let result = provider.signed_in(install);
+        if provider == Provider::Claude {
+            assert!(!result.unwrap());
+            for failure in ["false-positive", "status-error"] {
+                mode(failure);
+                let err = provider.signed_in(install).unwrap_err();
+                assert!(!format!("{err:#}").contains("PRIVATE"));
+            }
+        } else {
+            assert!(result.is_err());
+        }
         mode("ambiguous");
         assert!(provider.signed_in(install).is_err());
         fs::remove_file(status).unwrap();
@@ -2304,6 +2321,25 @@ fn project_memory_is_private_reviewed_and_checked_against_files() {
     assert_eq!(corrected, invoices);
     let found = review(&job);
     assert!(found.memory[0].stale.is_empty());
+    // Relinking to a new version of the same file may leave the visible
+    // prompt identical, but the pinned evidence must be reviewed again.
+    fs::write(root.join("billing.md"), "version three").unwrap();
+    save(Note {
+        id: Some(invoices),
+        ..note("Invoices use the customer currency", &["billing.md"])
+    });
+    assert!(
+        refuse(Action::LaunchReviewed(found.review_id.unwrap())).contains("Project Memory changed")
+    );
+    assert!(
+        ask(&paths, Action::Get)
+            .view
+            .unwrap()
+            .state
+            .tasks
+            .is_empty()
+    );
+    let found = review(&job);
     let out = ask(&paths, Action::LaunchReviewed(found.review_id.unwrap()));
     let state = out.view.unwrap().state;
     let task = &state.tasks[&out.saved.unwrap()];
@@ -2709,7 +2745,10 @@ fn updates_reach_only_their_recipients_once_and_survive_a_restart() {
     fs::write(root.join("src/auth.rs"), "fn parse_token_v2() {}").unwrap();
     assert!(refused(Action::SendUpdate(shown)).contains("Review the update again"));
     assert!(state().tasks[&task].updates.is_empty());
-    ask(&paths, Action::SendUpdate(review(&add).unwrap()));
+    let once = review(&add).unwrap();
+    ask(&paths, Action::SendUpdate(once.clone()));
+    assert!(refused(Action::SendUpdate(once)).contains("Review the update again"));
+    assert_eq!(state().tasks[&task].updates.len(), 1);
     wait("the first receipt", &|s| {
         receipts(s, task, 0) == [(page, Receipt::Acknowledged)]
     });
@@ -2780,6 +2819,111 @@ fn updates_reach_only_their_recipients_once_and_survive_a_restart() {
     assert!(refused(Action::SendUpdate(shown)).contains("can no longer receive"));
     thread::sleep(Duration::from_millis(900));
     assert_eq!(receipts(&state(), second, 0), [(queued, Receipt::Failed)]);
+}
+
+#[test]
+fn update_attachments_are_bound_to_the_review_and_the_queued_recipient() {
+    use mandoor::{
+        attachments,
+        steer::{self, Receipt},
+    };
+    let (_dir, paths, runtime, _root, project) = setup();
+    let task = ask(
+        &paths,
+        Action::Launch(draft(project, [Scenario::Pause, Scenario::Pause])),
+    )
+    .saved
+    .unwrap();
+    let first = task * 100;
+    let peer = first + 1;
+    let state = || ask(&paths, Action::Get).view.unwrap().state;
+    let wait = |ready: &dyn Fn(&State) -> bool| {
+        let since = Instant::now();
+        while !ready(&state()) {
+            assert!(since.elapsed() < Duration::from_secs(15));
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait(&|s| {
+        [first, peer]
+            .iter()
+            .all(|id| s.workers[id].status() == Status::Running)
+    });
+    ask(
+        &paths,
+        Action::Pause {
+            task,
+            worker: Some(first),
+        },
+    );
+    wait(&|s| s.workers[&first].hold_label() == Some("Paused"));
+    let copy = || {
+        attachments::store(
+            &paths,
+            "PRIVATE-picture.png",
+            include_bytes!("../assets/icon-dev.png"),
+        )
+        .unwrap()
+    };
+    let image = copy();
+    let mut draft = steer::Draft {
+        task,
+        workers: vec![first],
+        text: "See the attached example".into(),
+        attachments: vec![image.clone()],
+        ..Default::default()
+    };
+    let refuse = |action: Action| runtime::send(&paths, &action).unwrap().error.unwrap();
+    let review = |d: &steer::Draft| ask(&paths, Action::ReviewUpdate(d.clone())).update.unwrap();
+    let mut invalid = draft.clone();
+    invalid.attachments.push(image.clone());
+    assert!(refuse(Action::ReviewUpdate(invalid)).contains("Duplicate"));
+    let mut invalid = draft.clone();
+    invalid.attachments[0].bytes += 1;
+    assert!(refuse(Action::ReviewUpdate(invalid)).contains("Attach it again"));
+
+    let shown = review(&draft);
+    fs::write(image.path(&paths), "changed").unwrap();
+    assert!(refuse(Action::SendUpdate(shown)).contains("Attach it again"));
+    assert!(state().tasks[&task].updates.is_empty());
+    copy();
+    let shown = review(&draft);
+    ask(&paths, Action::SendUpdate(shown.clone()));
+    let held = &state().tasks[&task].updates[0];
+    assert_eq!(held.attachments, std::slice::from_ref(&image));
+    assert_eq!(held.deliveries.len(), 1);
+    assert_eq!(held.deliveries[0].to.worker, first);
+    assert_eq!(held.deliveries[0].receipt, Receipt::Queued);
+
+    // Startup cleanup must keep copies needed by an unfinished update.
+    let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(image.path(&paths))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    drop(runtime);
+    let _restarted = start(&paths);
+    assert!(image.path(&paths).exists());
+    assert!(refuse(Action::SendUpdate(shown)).contains("Review the update again"));
+    draft.workers = vec![peer];
+    ask(&paths, Action::SendUpdate(review(&draft)));
+    wait(&|s| s.tasks[&task].updates[1].deliveries[0].receipt == Receipt::Acknowledged);
+    fs::remove_file(image.path(&paths)).unwrap();
+    ask(
+        &paths,
+        Action::Continue {
+            task,
+            worker: Some(first),
+        },
+    );
+    wait(&|s| s.tasks[&task].updates[0].deliveries[0].receipt == Receipt::AttachmentUnavailable);
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    let text = serde_json::to_string(&timeline).unwrap();
+    assert!(text.contains("attachment was missing"));
+    assert!(!text.contains("PRIVATE") && !text.contains(&image.sha256));
+    ask(&paths, Action::Cancel(task));
 }
 
 #[test]
@@ -2886,6 +3030,7 @@ fn a_task_starts_only_when_its_decisions_and_checks_are_settled() {
     job.work[2].assignment.role = "tester".into();
     job.work[2].after = vec![0];
     let criterion = |text: &str, owner, verifier| Criterion {
+        output: None,
         text: text.into(),
         check: format!("Run the {text} check"),
         owner,
@@ -2911,6 +3056,13 @@ fn a_task_starts_only_when_its_decisions_and_checks_are_settled() {
     plan.work.truncate(1);
     assert!(look(&plan).error.is_none());
     blocked(&job, "Need input · All matching orders");
+    let mut edited = job.clone();
+    edited.description = "Export filtered orders as CSV.".into();
+    let held = look(&edited);
+    assert!(held.review_id.is_none() && held.error.is_some());
+    assert_eq!(held.questions[0].text, job.required[0]);
+    edited.description += "\nall matching orders or only this page?\nAnswer: Everything";
+    assert!(look(&edited).error.is_none());
     let mut later = job.clone();
     later.required.clear();
     assert!(look(&later).error.is_none());
@@ -2996,6 +3148,91 @@ fn a_task_starts_only_when_its_decisions_and_checks_are_settled() {
 }
 
 #[test]
+fn replacing_a_shared_output_keeps_queued_recipients_and_respects_running_ones() {
+    use mandoor::criteria::{Criterion, Output, Progress};
+    let (_dir, paths, _runtime, _root, project) = setup();
+    let mut job = draft(
+        project,
+        [
+            Scenario::Complete,
+            Scenario::Complete,
+            Scenario::Pause,
+            Scenario::Complete,
+            Scenario::Pause,
+        ],
+    );
+    job.work[1].after = vec![0];
+    job.work[2].after = vec![1];
+    job.work[3].after = vec![1, 4];
+    job.work[4].after = vec![1];
+    job.criteria.push(Criterion {
+        text: "API contract".into(),
+        check: "Check pagination".into(),
+        owner: Some(0),
+        verifier: Some(1),
+        output: Some(Output {
+            id: "pagination".into(),
+            consumers: vec![2, 3],
+        }),
+    });
+    let task = ask(&paths, Action::Launch(job)).saved.unwrap();
+    let id = |n: Id| task * 100 + n;
+    let wait = |done: &dyn Fn(&State) -> bool| {
+        let since = Instant::now();
+        loop {
+            let state = ask(&paths, Action::Get).view.unwrap().state;
+            if done(&state) {
+                return state;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(35),
+                "Timed out waiting for the contract"
+            );
+            thread::sleep(Duration::from_millis(70));
+        }
+    };
+    let state = wait(&|s| {
+        s.workers[&id(2)].status() == Status::Running
+            && s.workers[&id(4)].status() == Status::Running
+    });
+    assert_eq!(state.workers[&id(2)].inputs[0].producer, id(0));
+    assert!(state.workers[&id(4)].inputs.is_empty());
+    let offer = || Action::OfferRevision {
+        task,
+        criterion: 0,
+        correction: "Switch to cursors".into(),
+    };
+    assert!(
+        runtime::send(&paths, &offer())
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("has not ended")
+    );
+    ask(&paths, Action::Resume(id(2)));
+    wait(&|s| s.workers[&id(2)].done());
+    let review = ask(&paths, offer()).returning.unwrap();
+    assert_eq!(
+        review.revision.as_ref().unwrap().direct,
+        [id(1), id(2), id(3)]
+    );
+    assert_eq!(review.items.len(), 3);
+    ask(&paths, Action::Return(review));
+    let revised = wait(&|s| {
+        s.progress(&s.tasks[&task], 0) == Progress::Passed && s.latest(id(2)).unwrap().done()
+    });
+    assert_eq!(revised.workers[&id(4)].status(), Status::Running);
+    assert_eq!(revised.latest(id(2)).unwrap().inputs[0].producer, id(5));
+    assert_eq!(revised.workers[&id(3)].status(), Status::Queued);
+    assert!(revised.workers[&id(3)].inputs.is_empty());
+    assert!(revised.workers[&id(3)].after.contains(&id(6)));
+    ask(&paths, Action::Resume(id(4)));
+    let done = wait(&|s| s.workers[&id(3)].done());
+    assert_eq!(done.workers[&id(3)].inputs[0].producer, id(5));
+    assert_eq!(done.tasks[&task].workers.len(), 8);
+}
+
+#[test]
 fn a_running_plan_changes_only_where_work_has_not_started() {
     use mandoor::{criteria::Criterion, replan::Plan};
 
@@ -3013,6 +3250,7 @@ fn a_running_plan_changes_only_where_work_has_not_started() {
         job.work[n].after = vec![0];
     }
     let result = |text: &str, owner, verifier| Criterion {
+        output: None,
         text: text.into(),
         check: format!("Look at the {text}"),
         owner: Some(owner),
@@ -3182,6 +3420,7 @@ fn work_joins_and_leaves_a_running_plan_without_reusing_numbers() {
     job.work[1].after = vec![0];
     job.work[2].after = vec![1];
     job.criteria = vec![Criterion {
+        output: None,
         text: "An export".into(),
         check: "Open it".into(),
         owner: Some(1),
@@ -3247,6 +3486,7 @@ fn work_joins_and_leaves_a_running_plan_without_reusing_numbers() {
 
     // A new result needs an owner that has not started.
     let extra = |owner| Criterion {
+        output: None,
         text: "A summary".into(),
         check: "Read it".into(),
         owner,
@@ -3538,4 +3778,444 @@ fn a_full_disk_keeps_the_runtime_and_the_answer_of_a_finished_agent() {
     ask(&paths, Action::Cancel(waiting));
     let journal = Engine::load(&paths).unwrap();
     assert!(journal.state.idle());
+}
+
+#[test]
+fn reviewed_continuations_bind_one_completed_answer_and_never_resend_on_restart() {
+    use mandoor::{config::CODEX, continuation::Request};
+    let (dir, paths, mut service, root, project) = setup();
+    let exe = fixture_cli(&dir);
+    let mut p = ask(&paths, Action::Get).view.unwrap().state.projects[&project].clone();
+    p.max_workers = Some(1);
+    p.context = "Scoped context".into();
+    p.references.push("notes.md".into());
+    fs::write(root.join("notes.md"), "Reference example").unwrap();
+    fs::write(root.join("extra.md"), "PRIVATE-REFERENCE").unwrap();
+    ask(&paths, Action::Save(p));
+    ask(&paths, Action::ConfigureCodex(Some(exe.clone())));
+    let reject = |action| {
+        runtime::send(&paths, &action)
+            .unwrap()
+            .error
+            .expect("must refuse")
+    };
+    let state = || ask(&paths, Action::Get).view.unwrap().state;
+    let sent = || {
+        fs::read_to_string(exe.with_extension("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let wait = |id| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let w = state().workers[&id].clone();
+            if w.status() == Status::Completed {
+                break w;
+            }
+            assert!(
+                !w.status().terminal() && Instant::now() < deadline,
+                "{:?}",
+                w.progress
+            );
+            thread::sleep(Duration::from_millis(60));
+        }
+    };
+    for (index, mode) in [RunMode::Ask, RunMode::Plan].into_iter().enumerate() {
+        let mut job = draft(project, [Scenario::Complete]);
+        job.mode = mode;
+        job.description = format!("original {index}");
+        job.work[0].assignment.agent = Some(CODEX.into());
+        job.work[0].assignment.model = Some("fixture".into());
+        let token = ask(&paths, Action::ReadOnly(job)).review_id.unwrap();
+        let task = ask(&paths, Action::LaunchReviewed(token)).saved.unwrap();
+        let id = state().tasks[&task].workers[0];
+        let input = Request {
+            worker: id,
+            session: id,
+            text: "PRIVATE-CORRECTION".into(),
+            replaces: "initial example".into(),
+            references: vec!["extra.md".into()],
+        };
+        let review = || Action::ReviewContinuation(input.clone());
+        assert!(reject(review()).contains("completed"));
+        let original = wait(id);
+        assert!(state().can_follow_up(&original));
+        for bad in [
+            Request {
+                session: id + 1,
+                ..input.clone()
+            },
+            Request {
+                text: " ".into(),
+                ..input.clone()
+            },
+            Request {
+                references: vec!["../outside".into()],
+                ..input.clone()
+            },
+        ] {
+            reject(Action::ReviewContinuation(bad));
+        }
+        let discarded = ask(&paths, review()).review_id.unwrap();
+        ask(&paths, Action::DiscardReview(discarded));
+        reject(Action::LaunchReviewed(discarded));
+        let stale = ask(&paths, review()).review_id.unwrap();
+        fs::write(root.join("extra.md"), "changed since review").unwrap();
+        assert!(reject(Action::LaunchReviewed(stale)).contains("changed"));
+        fs::write(root.join("extra.md"), "PRIVATE-REFERENCE").unwrap();
+        fs::write(root.join("notes.md"), "new original").unwrap();
+        assert!(reject(review()).contains("earlier references changed"));
+        fs::write(root.join("notes.md"), "Reference example").unwrap();
+        let expired = ask(&paths, review()).review_id.unwrap();
+        drop(service);
+        service = start(&paths);
+        reject(Action::LaunchReviewed(expired));
+        let offer = ask(&paths, review());
+        let config = &offer.preview.as_ref().unwrap()[0];
+        for part in ["PRIVATE-REFERENCE", "PRIVATE-CORRECTION", "Final result"] {
+            assert!(config.context.contains(part));
+        }
+        assert!(!config.context.contains("Interim result"));
+        assert_eq!(sent(), 2 * index + 1);
+        let token = offer.review_id.unwrap();
+        assert_eq!(ask(&paths, Action::LaunchReviewed(token)).saved, Some(task));
+        reject(Action::LaunchReviewed(token));
+        reject(review());
+        let next = state().workers[&id].replaced_by.unwrap();
+        let completed = wait(next);
+        assert_eq!(&completed.config, config);
+        assert_ne!(original.backend_session, completed.backend_session);
+        assert_ne!(original.session, completed.session);
+        assert_eq!(original.status(), Status::Completed);
+        if mode == RunMode::Plan {
+            assert_eq!(state().tasks[&task].proposer(), Some(next));
+        }
+        drop(service);
+        service = start(&paths);
+        let after = state();
+        assert_eq!(after.tasks[&task].workers, [id, next]);
+        assert_eq!(after.workers[&id].progress.message, "Final result");
+        assert_eq!(
+            after.workers[&next].backend_session,
+            completed.backend_session
+        );
+        assert_eq!(sent(), 2 * index + 2);
+        let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+        let text = serde_json::to_string(&timeline).unwrap();
+        assert!(text.contains("continues from the completed answer"));
+        assert!(!text.contains("PRIVATE-"));
+    }
+}
+
+// The listener backlog should hold the next client until one of the eight
+// incomplete frames expires. Losing it is unsafe for non-repeatable commands.
+#[test]
+fn a_full_ipc_pool_accepts_one_waiting_launch_without_replay() {
+    use mandoor::platform::UnixStream;
+    use std::io::Write;
+
+    let (_dir, paths, _service, _root, project) = setup();
+    let mut partial = Vec::new();
+    for _ in 0..8 {
+        let mut stream = UnixStream::connect(paths.socket()).unwrap();
+        stream.write_all(b"{").unwrap();
+        partial.push(stream);
+    }
+    let launch = Action::Launch(draft(project, [Scenario::Input]));
+    let saved = ask(&paths, launch).saved.unwrap();
+    drop(partial);
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    assert_eq!(state.tasks.len(), 1);
+    assert!(state.tasks.contains_key(&saved));
+    assert_eq!(state.workers.len(), 1);
+}
+
+#[test]
+fn a_full_ipc_request_can_wait_for_a_slow_reply_without_being_sent_twice() {
+    use mandoor::{paths::Paths, platform::UnixListener};
+    use std::io::{Read, Write};
+
+    #[cfg(target_os = "macos")]
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths(dir.path().join("slow"));
+    paths.prepare().unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        socket.read_to_end(&mut request).unwrap();
+        assert_eq!(
+            request,
+            runtime::frame(&Action::LaunchReviewed(77)).unwrap()
+        );
+        // Longer than the deadline for an incomplete incoming frame.
+        thread::sleep(Duration::from_millis(3400));
+        let reply = runtime::Response {
+            protocol: runtime::PROTOCOL,
+            saved: Some(42),
+            ..Default::default()
+        };
+        socket
+            .write_all(&serde_json::to_vec(&reply).unwrap())
+            .unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    });
+    let reply = runtime::send(&paths, &Action::LaunchReviewed(77)).unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.saved, Some(42));
+}
+
+#[test]
+fn approval_raises_the_task_limit_only_once_across_reconnects() {
+    let (_dir, paths, _runtime, _root, project) = setup();
+    let mut job = draft(project, [Scenario::Pause; 3]);
+    job.attempt_limit = Some(1);
+    let task = ask(&paths, Action::Launch(job)).saved.unwrap();
+    let approve = || Action::ApproveAttempt { task, limit: 1 };
+    let first = ask(&paths, Action::Get).view.unwrap().state;
+    assert!(first.awaiting_attempt(&first.tasks[&task]));
+    let mut plan = first.plan(&first.tasks[&task]);
+    plan.steps[0].instructions = "Inspect the test report".into();
+    let review = ask(&paths, Action::ReviewPlan(plan)).replan.unwrap();
+    assert!(
+        review
+            .differences
+            .iter()
+            .any(|text| text.contains("Only 0 attempts left for 2 queued items"))
+    );
+    ask(&paths, approve());
+    assert!(runtime::send(&paths, &approve()).unwrap().error.is_some());
+    let after = ask(&paths, Action::Get).view.unwrap().state;
+    assert_eq!(after.tasks[&task].attempt_limit, Some(2));
+    assert_eq!(after.tasks[&task].attempts, 2);
+    assert!(after.needs_attempt(&after.workers[&(task * 100 + 2)]));
+    let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
+    assert!(
+        serde_json::to_string(&timeline)
+            .unwrap()
+            .contains("raised the task attempt limit from 1 to 2")
+    );
+}
+
+#[test]
+fn saved_draft_is_private_and_holds_files_without_keeping_a_review() {
+    use mandoor::attachments;
+    let (_dir, paths, runtime, root, project) = setup();
+    let brief = Draft {
+        project,
+        description: "Plan export before choosing workers".into(),
+        ..Default::default()
+    };
+    let save = |d| ask(&paths, Action::SaveDraft(d)).saved.unwrap();
+    let open = |version| {
+        ask(&paths, Action::OpenDraft { project, version })
+            .opened
+            .unwrap()
+    };
+    let incomplete = open(save(brief)).draft;
+    assert!(incomplete.work.is_empty());
+    assert!(
+        runtime::send(&paths, &Action::Preview(incomplete))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let reference = root.join("schema.md");
+    fs::write(&reference, "Private context v1").unwrap();
+    let item = attachments::store(&paths, "codes.csv", b"test CSV").unwrap();
+    let mut job = draft(project, [Scenario::Complete]);
+    job.work[0].assignment.references.push("schema.md".into());
+    job.work[0].assignment.model = Some("custom-model".into());
+    job.attachments.push(item.clone());
+    let version = save(job.clone());
+    job.saved_version = Some(version);
+    assert_eq!(open(version).draft, job);
+    let preview = ask(&paths, Action::Preview(job.clone()));
+    let token = preview.review_id.unwrap();
+    let saved =
+        fs::read_to_string(paths.0.join(format!("drafts/{project}/{version}.yaml"))).unwrap();
+    assert!(!saved.contains("Private context v1") && !root.join("drafts").exists());
+    assert!(open(version).warnings.is_empty());
+    assert!(
+        runtime::send(&paths, &Action::LaunchReviewed(token))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    fs::write(reference, "Private context v2").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(90_000);
+    fs::File::options()
+        .write(true)
+        .open(item.path(&paths))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    drop(runtime);
+    let _runtime = start(&paths);
+    let changed = open(version);
+    assert_eq!(changed.draft, job);
+    assert!(changed.warnings.iter().any(|s| s.contains("Item 1")));
+    assert!(item.path(&paths).is_file());
+    let current = ask(&paths, Action::Preview(job));
+    assert!(
+        current.preview.unwrap()[0]
+            .context
+            .contains("Private context v2")
+    );
+    assert!(
+        ask(&paths, Action::Get)
+            .view
+            .unwrap()
+            .state
+            .tasks
+            .is_empty()
+    );
+    let drafts = paths.0.join(format!("drafts/{project}"));
+    fs::write(drafts.join("unrelated.txt"), "keep").unwrap();
+    let removed = ask(&paths, Action::Remove(project)).view.unwrap().state;
+    assert!(removed.drafts.is_empty());
+    assert!(!drafts.join(format!("{version}.yaml")).exists());
+    assert_eq!(
+        fs::read_to_string(drafts.join("unrelated.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn pagination_answer_and_missing_contract_producer_are_reviewed_before_dispatch() {
+    use mandoor::{
+        criteria::{Criterion, Output},
+        memory::{Kind, Note},
+    };
+    let (_dir, paths, _process, _root, project) = setup();
+    let state = || ask(&paths, Action::Get).view.unwrap().state;
+    let mut p = state().projects[&project].clone();
+    p.max_workers = Some(2);
+    ask(&paths, Action::Save(p));
+    ask(
+        &paths,
+        Action::Remember(
+            project,
+            Note {
+                kind: Kind::Decision,
+                text: "Pagination: current page".into(),
+                why: "Existing CSV behavior".into(),
+                ..Default::default()
+            },
+        ),
+    );
+    let notes = || ask(&paths, Action::Memory(project)).memory;
+    let original = notes();
+    let mut job = draft(
+        project,
+        [
+            Scenario::Complete,
+            Scenario::Input,
+            Scenario::Complete,
+            Scenario::Complete,
+        ],
+    );
+    job.description =
+        "Export orders as CSV for Flutter and Go\nPagination: all matching orders".into();
+    for (i, what) in [
+        "Go contract",
+        "Independent review",
+        "Flutter client",
+        "CSV tests",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        job.work[i].assignment.instructions = what.into();
+        job.work[i].after = match i {
+            0 => vec![],
+            1 => vec![0],
+            _ => vec![1],
+        };
+    }
+    job.criteria.push(Criterion {
+        text: "Two pages of matching orders".into(),
+        check: "No missing or duplicated order IDs".into(),
+        owner: Some(0),
+        verifier: Some(1),
+        output: Some(Output {
+            id: "export-contract".into(),
+            consumers: vec![2, 3],
+        }),
+    });
+    let preview = |d: &Draft| runtime::send(&paths, &Action::Preview(d.clone())).unwrap();
+    let first = preview(&job);
+    assert_eq!(first.questions.len(), 1);
+    let question = first.questions[0].text.clone();
+    assert!(question.contains("Pagination"));
+    job.required.push(question.clone());
+    assert!(preview(&job).review_id.is_none());
+    job.description =
+        mandoor::interview::answer(&job.description, &question, "All matches across pages");
+    job.criteria[0].owner = None;
+    let blocked = preview(&job);
+    let reason = blocked.error.unwrap();
+    assert!(
+        reason.contains("export-contract") && reason.contains("[3, 4]"),
+        "{reason}"
+    );
+    assert!(state().tasks.is_empty());
+    job.criteria[0].owner = Some(0);
+    let ready = preview(&job);
+    assert_eq!(ready.questions.len(), 1);
+    assert_eq!(
+        ready.questions[0].answer.as_deref(),
+        Some("All matches across pages")
+    );
+    let task = ask(&paths, Action::LaunchReviewed(ready.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    let since = Instant::now();
+    let waiting = loop {
+        let s = state();
+        if s.workers[&id(1)].status() == Status::WaitingInput {
+            break s;
+        }
+        assert!(since.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(70));
+    };
+    assert_eq!(
+        waiting.tasks[&task]
+            .description
+            .matches("All matches across pages")
+            .count(),
+        1
+    );
+    for n in [2, 3] {
+        assert_eq!(waiting.workers[&id(n)].status(), Status::Queued);
+    }
+    let checker = &waiting.workers[&id(1)];
+    ask(
+        &paths,
+        Action::Reply(Reply {
+            worker: checker.id,
+            session: checker.session,
+            request: checker.progress.request.as_ref().unwrap().id,
+            answer: Answer::Text("IDs agree".into()),
+        }),
+    );
+    loop {
+        let s = state();
+        if [2, 3].iter().all(|&n| !s.workers[&id(n)].inputs.is_empty()) {
+            assert!(s.verdict(&s.tasks[&task], 0).unwrap().passed);
+            for n in [2, 3] {
+                assert_eq!(s.workers[&id(n)].inputs[0].producer, id(0));
+            }
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(40));
+        thread::sleep(Duration::from_millis(70));
+    }
+    assert_eq!(original, notes());
 }

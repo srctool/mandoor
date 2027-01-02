@@ -3,6 +3,18 @@ use gpui::component::switch::Switch;
 use mandoor::proposal;
 use mandoor::{engine::Task as Job, workspace};
 
+pub(super) fn missed_updates(old: Id, current: Id, cx: &App) -> impl IntoElement {
+    let message = format!(
+        "Worker #{current} did not receive updates sent to #{old}. Send them again if they still apply."
+    );
+    hint(message.clone(), cx)
+        .id(format!("missed-updates-{current}"))
+        .role(gpui::Role::Note)
+        .aria_label(message)
+        .whitespace_normal()
+        .text_color(cx.theme().warning)
+}
+
 const SCENARIOS: [Scenario; 18] = [
     Scenario::Complete,
     Scenario::Input,
@@ -49,11 +61,19 @@ fn release_panel(job: &Job, state: &State, candidate: String, cx: &Ctx) -> Div {
     let project = &job.project_name;
     let commit = job.combined.as_ref().map(|c| c.tip.as_str());
     let missing = state.missing_reviews(job);
+    let pending = state.unverified_results(job);
     let checks = job
         .workers
         .iter()
         .map(|id| &state.workers[id])
-        .filter(|w| w.replaced_by.is_none() && w.done() && w.review.is_some())
+        .filter(|w| {
+            w.replaced_by.is_none()
+                && !w.dropped
+                && w.done()
+                && w.review
+                    .as_ref()
+                    .is_some_and(|r| Some(r.commit.as_str()) == commit)
+        })
         .map(|w| format!("{} #{}", w.config.name, w.id))
         .collect::<Vec<_>>();
     let decide = |approved| {
@@ -95,13 +115,17 @@ fn release_panel(job: &Job, state: &State, candidate: String, cx: &Ctx) -> Div {
             "Review the results below. Your decision applies to this candidate only and publishes nothing.",
             cx,
         ))
-        .when(!missing.is_empty(), |p| p.child(hint(
+        .when(!pending.is_empty(), |p| p.child(hint(
+            format!("Results {pending:?} need a current independent check. Review the results below before approval."),
+            cx
+        ).whitespace_normal().text_color(cx.theme().warning)))
+        .when(!missing.is_empty() && pending.is_empty(), |p| p.child(hint(
             format!("No recorded input revision for checks {missing:?}. Reject this candidate and run a new task."),
             cx
         ).text_color(cx.theme().warning)))
         .child(
             row()
-                .when(missing.is_empty(), |r| r.child(button("release-approve", "Approve", true, cx, decide(true)).accessibility_label(label("Approve"))))
+                .when(missing.is_empty() && pending.is_empty(), |r| r.child(button("release-approve", "Approve", true, cx, decide(true)).accessibility_label(label("Approve"))))
                 .child(button("release-reject", "Reject", false, cx, decide(false)).accessibility_label(label("Reject"))),
         )
 }
@@ -112,6 +136,12 @@ pub(super) fn optional(s: String) -> Option<String> {
 impl Ui {
     pub(super) fn pick_project(&mut self, id: Id) {
         self.pickers.remove(&choices::Field::Roles);
+        if self.new_project != id {
+            self.mentions = Default::default();
+        }
+        self.comparison = Default::default();
+        self.versions = Default::default();
+        self.workflows = Default::default();
         self.new_project = id;
         self.memory = Default::default();
         self.remember = false;
@@ -122,7 +152,9 @@ impl Ui {
         self.checks.clear();
         self.work.clear();
         self.release = false;
+        self.versions.autonomy = None;
         if let Some(p) = self.view.state.projects.get(&id) {
+            self.versions.budget = p.token_budget.map(|n| n.to_string()).unwrap_or_default();
             for role in &p.defaults {
                 if self
                     .view
@@ -150,6 +182,7 @@ impl Ui {
         {
             self.send(Cmd::DiscardReview(id));
         }
+        self.workflows.close();
         self.run_mode = mode;
         self.checks.clear();
         self.error = None;
@@ -268,6 +301,7 @@ impl Ui {
                 .text_color(cx.theme().warning),
             );
         }
+        info = info.children(self.base_check(w, cx));
         let place = match &workspace.place {
             Place::Open => format!("Worktree · {}", tree.path.display()),
             Place::Removing => "Removing its worktree".into(),
@@ -323,7 +357,19 @@ impl Ui {
     }
     pub(super) fn task_draft(&self, cx: &App) -> Option<Draft> {
         let mut work = self.work.clone();
-        let references = self.references(cx).unwrap_or_default();
+        // Opening a version publishes its model before the next render
+        // mounts the text inputs. An empty mounted field is still an edit.
+        let field_or_seed = |key: &str, seed: &str| {
+            if self.fields.contains_key(key) {
+                self.val(key, cx)
+            } else {
+                seed.to_owned()
+            }
+        };
+        let references = self
+            .fields
+            .contains_key("description")
+            .then(|| self.references(cx).unwrap_or_default());
         for (i, job) in work.iter_mut().enumerate() {
             if self.run_mode.read_only() {
                 job.scenario = Scenario::Complete;
@@ -339,26 +385,70 @@ impl Ui {
                 .and_then(|c| project.role(c, &assignment.role).ok())
                 .map(|(_, w)| w)
                 .unwrap_or_default();
-            let agent = optional(self.val(&format!("agent{i}"), cx));
-            let model = optional(self.val(&format!("model{i}"), cx));
-            assignment.agent =
-                agent.filter(|id| Some(id) != worker.agent.as_ref().or(project.agent.as_ref()));
-            assignment.model =
-                model.filter(|id| Some(id) != worker.model.as_ref().or(project.model.as_ref()));
-            assignment.instructions = self.val(&format!("extra{i}"), cx);
+            if self.fields.contains_key(&format!("agent{i}")) {
+                assignment.agent = optional(self.val(&format!("agent{i}"), cx))
+                    .filter(|id| Some(id) != worker.agent.as_ref().or(project.agent.as_ref()));
+            }
+            if self.fields.contains_key(&format!("model{i}")) {
+                assignment.model = optional(self.val(&format!("model{i}"), cx))
+                    .filter(|id| Some(id) != worker.model.as_ref().or(project.model.as_ref()));
+            }
+            if self.fields.contains_key(&format!("extra{i}")) {
+                assignment.instructions = self.val(&format!("extra{i}"), cx);
+            }
             job.scope = if self.run_mode.read_only() {
                 vec![]
             } else {
-                split_scope(&self.val(&format!("scope{i}"), cx))
+                if self.fields.contains_key(&format!("scope{i}")) {
+                    split_scope(&self.val(&format!("scope{i}"), cx))
+                } else {
+                    job.scope.clone()
+                }
             };
-            assignment.references = references.clone();
+            if self.run_mode.read_only() {
+                assignment.exclusive.clear();
+            } else if self.fields.contains_key(&format!("resources{i}")) {
+                let value = self.val(&format!("resources{i}"), cx);
+                assignment.exclusive = if value.is_empty() {
+                    vec![]
+                } else {
+                    value.split(',').map(|r| r.trim().to_owned()).collect()
+                };
+            }
+            if self.run_mode.read_only() {
+                assignment.planned.clear();
+            } else if self.fields.contains_key(&format!("planned{i}")) {
+                assignment.planned = split_scope(&self.val(&format!("planned{i}"), cx));
+            }
+            if let Some(references) = &references {
+                assignment.references.clone_from(references);
+            }
         }
         Some(Draft {
+            saved_version: if self.run_mode == RunMode::Task {
+                self.versions.version
+            } else {
+                None
+            },
+            workflow: self.workflows.applied.clone(),
             mode: self.run_mode,
             project: self.new_project,
-            description: self.val("description", cx),
+            description: field_or_seed("description", &self.prompt_seed),
             work,
             release: self.release && !self.run_mode.read_only(),
+            attempt_limit: if self.run_mode == RunMode::Task {
+                optional(field_or_seed("attempt-limit", &self.versions.limit))
+                    .map(|n| n.parse().unwrap_or(0))
+            } else {
+                None
+            },
+            token_budget: if self.run_mode == RunMode::Task {
+                optional(field_or_seed("token-budget", &self.versions.budget))
+                    .map(|n| n.parse().unwrap_or(0))
+            } else {
+                None
+            },
+            autonomy: (self.versions.autonomy).filter(|_| self.run_mode == RunMode::Task),
             attachments: self.attachments.clone(),
             without: self.memory.without.clone(),
             no_memory: self.memory.off,
@@ -373,6 +463,10 @@ impl Ui {
         })
     }
     pub(super) fn submit_prompt(&mut self, cx: &mut Ctx) {
+        if self.pending_attachments != 0 {
+            self.error = Some("Wait for the attachments to finish copying.".into());
+            return;
+        }
         if let Err(err) = self.references(cx) {
             self.error = Some(format!("{err:#}"));
             return;
@@ -430,6 +524,14 @@ impl Ui {
         Some(body)
     }
     pub(super) fn review_again(&mut self, cx: &mut Ctx) {
+        if self.pending_attachments != 0 {
+            self.error = Some("Wait for the attachments to finish copying.".into());
+            return;
+        }
+        if let Err(err) = self.references(cx) {
+            self.error = Some(format!("{err:#}"));
+            return;
+        }
         if let Some(draft) = self.task_draft(cx) {
             self.send(Cmd::Preview(draft));
         }
@@ -524,6 +626,12 @@ impl Ui {
                             .child(format!("{} · {}", check.name, check.reason)),
                     ),
             );
+            if self.review.is_none()
+                && check.outcome == Outcome::Failed
+                && let Some(report) = &check.context
+            {
+                list = list.children(self.context_sources(report.item, cx));
+            }
         }
         list
     }
@@ -545,6 +653,7 @@ impl Ui {
                 .aria_toggled(choice(mode == self.run_mode)),
             );
         }
+        let filter = self.filter_field(window, cx);
         let interview = self.interview(window, cx);
         if let Some((id, draft, resolved)) = &self.review {
             let local = *id == LOCAL_PREVIEW;
@@ -552,13 +661,16 @@ impl Ui {
             let mut body = col()
                 .child(modes)
                 .child(heading(if local {
-                    "Local preview · Nothing will be sent"
-                } else if external {
-                    "Review before sending to Codex"
+                    format!("{:?} · Local preview · Nothing will be sent", draft.mode)
                 } else {
-                    "Review task · simulation"
+                    format!(
+                        "Review {:?} · {}",
+                        draft.mode,
+                        guidance::execution_label(resolved.iter().map(|r| r.adapter.as_str()))
+                    )
                 }))
-                .child(draft.description.clone());
+                .child(draft.description.clone())
+                .child(self.before_start(draft, resolved, local, cx));
             if external {
                 body = body.child(self.codex_review(cx));
             }
@@ -570,15 +682,23 @@ impl Ui {
             body = body
                 .children(self.attached(&draft.attachments, cx))
                 .child(self.readiness(cx))
+                .when(draft.mode == RunMode::Task, |body| {
+                    body.child(self.comparison.panel(cx))
+                })
+                .children(self.first_round(draft, resolved, cx))
+                .child(hint(self.request_total(draft, resolved), cx).whitespace_normal())
                 .children(interview)
                 .children(self.reviewed_criteria(draft, cx))
                 .children(self.suggested_roles(cx))
+                .children(self.smaller_team(draft, cx))
                 .children(self.recalled_notes(cx))
                 .child(self.check_list(cx));
-            if draft.release {
-                body = body.child(hint("Ends with your release decision.", cx));
-            }
-            for (r, job) in resolved.iter().zip(&draft.work) {
+            let visible = self.filtered_items(draft, cx);
+            body = body
+                .children(filter)
+                .children(self.hidden_items(draft.work.len() - visible.len(), cx));
+            for index in visible {
+                let (r, job) = (&resolved[index], &draft.work[index]);
                 body = body
                     .child(heading(
                         if let Some(provider) =
@@ -592,7 +712,7 @@ impl Ui {
                                 let after: Vec<_> =
                                     job.after.iter().map(|i| self.item_name(*i)).collect();
                                 let wait = if after.is_empty() {
-                                    "Starts at once".into()
+                                    "No prerequisites".into()
                                 } else {
                                     format!("Waits for {}", after.join(", "))
                                 };
@@ -601,11 +721,33 @@ impl Ui {
                                 } else {
                                     format!(" · May change {}", job.scope.join(", "))
                                 };
-                                format!("{wait}{scope} · Scenario · {:?}", job.scenario)
+                                let needs = &job.assignment.exclusive;
+                                let resources = if needs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · Exclusive use · {}", needs.join(", "))
+                                };
+                                let inputs = if job.assignment.planned.is_empty() {
+                                    String::new()
+                                } else {
+                                    let files = job.assignment.planned.join(", ");
+                                    format!(" · Planned inputs · {files}")
+                                };
+                                format!(
+                                    "{} · {wait}{scope}{resources}{inputs} · Scenario · {:?}",
+                                    self.item_name(index),
+                                    job.scenario
+                                )
                             }
                         },
                     ))
+                    .children(
+                        self.needed_for(draft, index)
+                            .map(|line| hint(line, cx).whitespace_normal()),
+                    )
                     .when_some(self.account_line(r, cx), |p, line| p.child(line))
+                    .child(hint(self.request_line(draft, resolved, index), cx).whitespace_normal())
+                    .children(self.context_sources(index, cx))
                     .child(projects::effective(r, cx));
             }
             let actions = row().child(button("back", "Edit", false, cx, |v, _| {
@@ -650,23 +792,19 @@ impl Ui {
             .gap_3()
             .child(modes)
             .child(hint(
-                match self.run_mode {
-                    RunMode::Ask => "Ask a question using read-only context. Codex requests require review.",
-                    RunMode::Plan => "Draft steps, risks and checks. No changes will run.",
-                    RunMode::Task => {
-                        "Review assignments and permissions before starting the simulation."
-                    }
-                },
+                guidance::mode_hint(self.run_mode,&self.val("description",cx)),
                 cx,
-            ))
+            ).whitespace_normal())
             .child(self.prompt_field(window, cx))
             .child(self.attachment_row(cx))
             // What holds the start comes first.
             .when(!self.checks.is_empty(), |d| {
-                d.child(self.readiness(cx)).children(interview)
+                d.child(self.readiness(cx)).children(self.repairs(cx)).children(interview)
             })
             .child(heading("Project"))
             .child(projects)
+            .children(self.draft_controls(cx))
+            .children(self.workflows(&c,cx))
             .child(hint(
                 format!(
                     "{} / {} slots in use  ·  Mock supports all modes. Codex supports Ask and Plan.",
@@ -690,6 +828,24 @@ impl Ui {
                         |v, _| v.assignments_open = !v.assignments_open,
                     )),
             );
+        let nobody = (self.view.coordinator.as_ref())
+            .is_some_and(|c| !c.roles.is_empty() && p.enabled_roles(c).is_empty());
+        if nobody {
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        hint("No worker is on in this project.", cx).text_color(cx.theme().warning),
+                    )
+                    .child(button(
+                        "choose-workers",
+                        "Choose workers",
+                        true,
+                        cx,
+                        |ui, cx| ui.leave_for_settings(None, cx),
+                    )),
+            );
+        }
         body = body.child(self.picker(choices::Field::Roles, window, cx));
         if !self.work.is_empty() {
             body = body.child(hint(
@@ -698,6 +854,27 @@ impl Ui {
             ));
         }
         if !self.run_mode.read_only() {
+            let seed = self.versions.limit.clone();
+            body=body.child(self.field("attempt-limit","Task attempt limit (optional, 1–100)",&seed,false,window,cx))
+                .child(hint("Each start counts once, including retries. At the limit, queued work waits for your approval.",cx).whitespace_normal());
+            let seed = self.versions.budget.clone();
+            body = body
+                .child(self.field(
+                    "token-budget",
+                    "Token budget (optional, shared by all workers)",
+                    &seed,
+                    false,
+                    window,
+                    cx,
+                ))
+                .child(
+                    hint(
+                        "A planning limit. Each start reserves its request and an answer until the agent reports its use. Running work always finishes. Only simulated agents support it now.",
+                        cx,
+                    )
+                    .whitespace_normal(),
+                );
+            body = body.child(self.autonomy_choices(cx));
             let on = self.release;
             body = body.child(
                 row()
@@ -722,8 +899,13 @@ impl Ui {
                     )),
             );
         }
+        if let Some(draft) = self.task_draft(cx) {
+            body = body.children(self.smaller_team(&draft, cx));
+        }
         if self.run_mode == RunMode::Task {
-            body = body.child(self.criteria_editor(window, cx));
+            body = body
+                .children(self.order_writers(cx))
+                .child(self.criteria_editor(window, cx));
         }
         if self.assignments_open {
             for (i, job) in self.work.clone().into_iter().enumerate() {
@@ -743,7 +925,32 @@ impl Ui {
                         cx,
                     )
                 });
+                let resources = (!self.run_mode.read_only()).then(|| {
+                    self.field(
+                        &format!("resources{i}"),
+                        "Exclusive resources (optional, such as emulator-1, port-8080)",
+                        &job.assignment.exclusive.join(", "),
+                        false,
+                        window,
+                        cx,
+                    )
+                });
+                // Nothing can be created before the first item.
+                let planned = (!self.run_mode.read_only() && !job.after.is_empty()).then(|| {
+                    self.field(
+                        &format!("planned{i}"),
+                        "Planned inputs (files that earlier items create, such as docs/api.yaml)",
+                        &job.assignment.planned.join(", "),
+                        false,
+                        window,
+                        cx,
+                    )
+                });
                 let edits = job.scenario.edits();
+                let focus = self.focus_input.as_ref() == Some(&format!("scenario{i}"));
+                if focus {
+                    self.focus_input = None
+                }
                 let mut scenarios = row().flex_wrap();
                 for scenario in SCENARIOS {
                     scenarios = scenarios.child(
@@ -754,11 +961,26 @@ impl Ui {
                             cx,
                             move |v, _| v.work[i].scenario = scenario,
                         )
+                        .when(focus && scenario == job.scenario, |b| {
+                            review::focus_group(b, window, cx)
+                        })
                         .aria_toggled(choice(scenario == job.scenario)),
                     )
                 }
-                let agent = settings
+                let account = self
+                    .account_choices(super::accounts::Target::Work(i), window, cx)
+                    .map(|line| {
+                        let focus = self.focus_input.as_ref() == Some(&format!("account{i}"));
+                        if focus {
+                            self.focus_input = None;
+                        }
+                        review::reveal(line, focus, &self.editor_scroll)
+                    });
+                let agent = job
+                    .assignment
                     .agent
+                    .clone()
+                    .or(settings.agent)
                     .or_else(|| p.agent.clone())
                     .unwrap_or_else(|| MOCK.into());
                 let model = settings
@@ -798,7 +1020,7 @@ impl Ui {
                                 ))
                                 .child(self.model_field(models::Slot::Work(i), &model, window,cx)),
                         )
-                        .when_some(if self.run_mode.read_only() {self.account_choices(super::accounts::Target::Work(i),cx)} else {None},|d,choices|d.child(choices))
+                        .children(account.filter(|_|self.run_mode.read_only()))
                         .child(self.field(
                             &format!("extra{i}"),
                             "Task-specific instructions",
@@ -808,6 +1030,8 @@ impl Ui {
                             cx,
                         ))
                         .when_some(scope, |d, scope| d.child(scope))
+                        .children(resources)
+                        .children(planned)
                         .when(!self.run_mode.read_only(), |d| {
                             d.child(
                                 row()
@@ -829,7 +1053,7 @@ impl Ui {
                                     .items_end(),
                             )
                             .child(hint("Mock scenario", cx))
-                            .child(scenarios)
+                            .child(review::reveal(scenarios,focus,&self.editor_scroll))
                             .when(edits, |panel| {
                                 panel.child(hint("Commits one line to mandoor-simulation/ in a separate Git worktree. Your checkout stays unchanged.", cx))
                             })
@@ -1047,6 +1271,68 @@ impl Ui {
         let Some(task) = self.view.state.tasks.get(&id).cloned() else {
             return col().child(goto("All Tasks", Page::Tasks(None), cx));
         };
+        if let Some(request) = &self.following
+            && let Some((token, draft, configs)) = &self.review
+            && let Some(source) = self.view.state.workers.get(&request.worker)
+            && let Some(config) = configs.first()
+        {
+            let changed = !self.view.state.can_follow_up(source)
+                || self.view.generation != *token
+                || self.follow_up_request(cx).as_ref() != Some(request);
+            let mut body = col()
+                .child(heading(format!("Review follow-up · {:?} #{id} · {}",task.mode,task.project_name)))
+                .child(format!("{} #{} · Account {}", source.config.name, source.id,
+                    self.account_name(config.account.as_deref())))
+                .child(hint("This sends the original prompt, the earlier answer and your update to a fresh session. The earlier answer stays in the timeline.",cx).whitespace_normal())
+                .child(draft.description.clone())
+                .child(self.codex_review(cx))
+                .child(self.check_list(cx));
+            if task.mode == RunMode::Plan && task.proposer() == Some(source.id) {
+                body = body.child(
+                    hint(format!("Available roles · {}", task.roles.join(", ")), cx)
+                        .whitespace_normal(),
+                );
+            }
+            return body
+                .child(projects::effective(config, cx))
+                .when(changed, |d| {
+                    d.child(hint(
+                        "This review expired. Return to the editor and review again.",
+                        cx,
+                    ))
+                })
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(button(
+                            "edit-follow-up",
+                            "Back to edit",
+                            false,
+                            cx,
+                            |ui, _| {
+                                if let Some((token, _, _)) = ui.review.take() {
+                                    ui.send(Cmd::DiscardReview(token));
+                                }
+                                ui.following = None;
+                            },
+                        ))
+                        .when(!changed && self.review_ready(), |d| {
+                            d.child(button(
+                                "send-follow-up",
+                                "Send follow-up to Codex",
+                                true,
+                                cx,
+                                |ui, cx| {
+                                    if ui.follow_up_request(cx) == ui.following
+                                        && ui.following.is_some()
+                                    {
+                                        ui.start_reviewed();
+                                    }
+                                },
+                            ))
+                        }),
+                );
+        }
         if let Some(worker) = self.switching
             && let Some((token, draft, configs)) = &self.review
             && let Some(w) = self.view.state.workers.get(&worker)
@@ -1087,7 +1373,8 @@ impl Ui {
         }
         let after_kill = self.after_kill(&task, window, cx);
         let steering = self.steering_panel(id, window, cx);
-        let criteria = self.task_criteria(&task, window, cx);
+        let summary = self.view.state.session_summary(&task);
+        let criteria = self.task_criteria(&task, &summary, window, cx);
         let replan = self.replan_panel(&task, window, cx);
         let killable = |id| self.view.state.workers[id].can_kill();
         if task.workers.iter().any(killable) {
@@ -1101,15 +1388,43 @@ impl Ui {
                 row()
                     .flex_wrap()
                     .children(steer::controls(&self.view.state, (id, None), cx))
-                    .children(self.replan_button(&task, cx)),
+                    .children(self.replan_button(&task, cx))
+                    .children(self.compare_button(&task, cx))
+                    .children(self.intents_button(&task, cx)),
             )
+            .children(self.intents_panel(&task, cx))
+            .children(self.result_card(&task, cx))
+            .child(self.session_panel(&task, &summary, cx))
             .children(steering)
             .children(replan)
             .children(criteria)
             .children(self.updates(&task, cx))
             .child(task.description.clone())
+            .when_some(task.saved_version, |list, version| {
+                list.child(hint(format!("Started from saved draft #{version}"), cx))
+            })
             .when_some(self.timeline_summary(&task), |list, text| list.child(text))
             .children(self.attached(&task.attachments, cx));
+        if let Some(limit) = task.attempt_limit {
+            let id = task.id;
+            let mut usage = row()
+                .flex_wrap()
+                .child(format!("Worker attempts · {} of {limit}", task.attempts));
+            if self.view.state.awaiting_attempt(&task) {
+                usage = usage.child(tag(Status::WaitingApproval, cx)).child(button(
+                    format!("approve-attempt-{id}"),
+                    format!("Approve one more attempt · raise to {}", limit + 1),
+                    false,
+                    cx,
+                    move |ui, _| ui.send(Cmd::ApproveAttempt { task: id, limit }),
+                ));
+            }
+            list = list.child(usage);
+        }
+        list = list
+            .children(self.task_autonomy(&task, cx))
+            .children(self.repeated_failures(&task, cx))
+            .children(self.task_tokens(&task, cx));
         if self.view.state.awaiting_release(&task) {
             match self.view.state.candidate(&task) {
                 Ok(candidate) => {
@@ -1211,6 +1526,22 @@ impl Ui {
                     )),
             );
         }
+        if self.view.state.projects.contains_key(&task.project)
+            && mandoor::memory::draft(&self.view.state, &task).is_some()
+        {
+            let id = task.id;
+            list = list.child(
+                row()
+                    .child(button(
+                        "draft-note",
+                        "Draft a note from the result",
+                        false,
+                        cx,
+                        move |ui, _| ui.draft_note(id),
+                    ))
+                    .child(hint("Nothing is saved until you confirm it", cx)),
+            );
+        }
         if let Some(combined) = &task.combined {
             let branch = workspace::tree(&self.paths, task.id, None).branch;
             let merged = task
@@ -1228,6 +1559,12 @@ impl Ui {
                     short(&combined.repository.base),
                     if self.view.state.matches(&task, Status::Completed) {
                         "Merge it into your own branch when you are ready."
+                    } else if self.view.state.awaiting_release(&task) {
+                        "Waiting for your release decision."
+                    } else if task.decision.as_ref().is_some_and(|d| !d.approved) {
+                        "Release rejected. This branch is preserved for review."
+                    } else if summary.remaining.is_empty() {
+                        "Review the outstanding checks before release."
                     } else {
                         "More work is still open."
                     }
@@ -1239,7 +1576,12 @@ impl Ui {
             }
             list = list.child(info);
         }
+        let arrived = self.timeline.arrived();
         let timeline = self.timeline_panel(&task, cx);
+        let timeline = review::reveal(timeline, arrived.is_some(), &self.task_scroll);
+        if let Some(focus) = arrived {
+            window.defer(cx, move |w, cx| focus.focus(w, cx));
+        }
         let mut workers = task.workers;
         let multiple = workers.len() > 1;
         workers.sort_by_key(|id| {
@@ -1338,15 +1680,7 @@ impl Ui {
             card = card.child(hint(format!("Replaced by #{next}"), cx));
         }
         if let Some(old) = self.view.state.updates_left_behind(&w) {
-            card = card.child(
-                hint(
-                    format!(
-                        "Updates to #{old} were not sent here. Send them again if they still apply."
-                    ),
-                    cx,
-                )
-                .text_color(cx.theme().warning),
-            );
+            card = card.child(missed_updates(old, w.id, cx));
         }
         if let Some(point) = &w.checkpoint {
             let steps = point.steps.len();
@@ -1358,6 +1692,15 @@ impl Ui {
                     short(&point.commit)
                 ),
                 cx,
+            ));
+        }
+        if self.view.state.can_recheck(&w) {
+            card = card.child(button(
+                format!("recheck-{worker}"),
+                "Check latest revision",
+                true,
+                cx,
+                move |ui, _| ui.send(Cmd::Retry(worker)),
             ));
         }
         if self.view.state.can_retry(&w) {
@@ -1393,6 +1736,30 @@ impl Ui {
         if let Some(line) = self.workspace_info(&w, cx) {
             card = card.child(line);
         }
+        if !w.exclusive().is_empty() {
+            let status = if w.reserves_resources() {
+                "Reserved"
+            } else if w.status() == Status::Queued {
+                "Needs"
+            } else {
+                "Released"
+            };
+            card = card.child(
+                hint(format!("{status} · {}", w.exclusive().join(", ")), cx).whitespace_normal(),
+            );
+        }
+        for input in &w.inputs {
+            card = card.child(
+                hint(
+                    format!(
+                        "Input · {} from #{} · checked by #{}",
+                        input.id, input.producer, input.verifier
+                    ),
+                    cx,
+                )
+                .whitespace_normal(),
+            );
+        }
         let received = self.view.state.handoffs(&w);
         if !received.is_empty() {
             let from: Vec<_> = received
@@ -1402,6 +1769,21 @@ impl Ui {
             card = card.child(hint(format!("Handoffs · {}", from.join(", ")), cx));
         }
         let mut controls = row().flex_wrap();
+        if self.view.state.can_follow_up(&w) {
+            controls = controls.child(steer::follow_up_button(&w, cx));
+        } else if w.config.can().follow_up && w.replaced_by.is_none() && !w.status().terminal() {
+            card = card.child(hint("Live input is unavailable. Follow up in a fresh session once the answer is complete.",cx).whitespace_normal());
+        }
+        if w.status().terminal() {
+            let project = w.project;
+            controls = controls.child(button(
+                format!("later-from-{worker}"),
+                "Save for later",
+                false,
+                cx,
+                move |ui, _| ui.open_follow_ups(project, Some(worker)),
+            ));
+        }
         if multiple && w.can_cancel() {
             let session = w.session;
             controls = controls.child(button(

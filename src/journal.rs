@@ -15,7 +15,7 @@ use std::{collections::BTreeSet, fs, mem, path::Path};
 /// Raise this whenever a saved event changes, including a new kind of event.
 /// An older build then refuses the file by its version, before reading events
 /// that it cannot know. `tests/formats.rs` fails until both agree.
-pub const JOURNAL: u32 = 4;
+pub const JOURNAL: u32 = 9;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

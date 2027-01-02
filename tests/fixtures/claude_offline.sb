@@ -1,0 +1,13 @@
+; Opt-in macOS diagnostics only. A denied or unsupported policy must fail the test.
+(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-exec (literal (param "CLI")))
+(allow file-read* (literal (param "CLI"))
+    (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+    (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
+    (subpath (param "TRIAL")))
+(allow file-read-metadata (literal "/") (literal "/dev") (literal "/usr"))
+(allow file-map-executable (literal (param "CLI")) (subpath "/System") (subpath "/usr/lib"))
+(allow sysctl-read)
+(allow signal (target self))

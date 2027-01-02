@@ -1,11 +1,73 @@
 //! What each adapter can do. The engine asks for an ability and never for a
 //! name, so a new adapter starts with everything switched off.
+use crate::engine::{Status, TokenUsage};
 use crate::{
     config::{CODEX, MOCK, Policy, Resolved},
     providers,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::sync::mpsc;
+
+/// Process events are ephemeral. The engine journals only verified state
+/// transitions. Dispatch must be acknowledged before any prompt is written.
+pub(crate) enum Event {
+    Dispatch(u32, mpsc::Sender<()>),
+    Connected,
+    Ready(String),
+    Message(String),
+    Usage(TokenUsage),
+    Interaction(Interaction),
+    End(Status, String),
+}
+
+/// These external runs have no reply channel or write permission. Keep just
+/// the category, never arguments, question text, tool output or filenames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interaction {
+    InputRequest,
+    ApprovalRequest,
+    ToolUse,
+    FileChange,
+}
+
+impl std::fmt::Display for Interaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InputRequest => "The provider requested input during a non-interactive run.",
+            Self::ApprovalRequest => "The provider requested approval. No permission was granted.",
+            Self::ToolUse => "The provider reported tool use during a read-only run.",
+            Self::FileChange => "The provider reported a file change during a read-only run.",
+        })
+    }
+}
+impl std::error::Error for Interaction {}
+
+impl Interaction {
+    pub(crate) fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "request_user_input" | "input_request" | "user_input_request" => {
+                Some(Self::InputRequest)
+            }
+            "approval_request" | "permission_request" | "request_approval" => {
+                Some(Self::ApprovalRequest)
+            }
+            "file_change" | "file_changed" => Some(Self::FileChange),
+            "tool_use" | "tool_result" | "server_tool_use" | "command_execution"
+            | "mcp_tool_call" | "collab_tool_call" | "web_search" | "dynamic_tool_call" => {
+                Some(Self::ToolUse)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tool(name: Option<&str>) -> Self {
+        match name {
+            Some("AskUserQuestion" | "request_user_input") => Self::InputRequest,
+            _ => Self::ToolUse,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +83,8 @@ pub struct Capabilities {
     pub native_worktrees: bool,
     pub models: bool,
     pub usage: bool,
+    /// Counts the tokens of a request before it is sent.
+    pub counts_tokens: bool,
     pub enforce_writes: bool,
     /// Files and images sent with the prompt.
     pub attachments: bool,
@@ -33,6 +97,8 @@ pub struct Capabilities {
     pub edits: bool,
     /// Takes an update while it works.
     pub steer: bool,
+    /// Can start a separate reviewed prompt from a completed answer.
+    pub follow_up: bool,
     /// Stops between two steps and continues later.
     pub pause: bool,
     /// A new attempt can join the same task without another review.
@@ -54,6 +120,7 @@ pub fn capabilities(adapter: &str) -> Capabilities {
             enforce_writes: true,
             runs: true,
             quota: adapter == CODEX,
+            follow_up: adapter == CODEX,
             ..Default::default()
         }
     } else if adapter == MOCK {
@@ -74,6 +141,7 @@ pub fn capabilities(adapter: &str) -> Capabilities {
             retry: true,
             replan: true,
             checks: true,
+            counts_tokens: true,
             ..Default::default()
         }
     } else {
@@ -98,7 +166,7 @@ impl Capabilities {
         );
         Ok(())
     }
-    pub fn features(self) -> [(&'static str, bool); 12] {
+    pub fn features(self) -> [(&'static str, bool); 13] {
         [
             ("Streaming", self.streaming),
             ("Structured events", self.structured),
@@ -106,6 +174,7 @@ impl Capabilities {
             ("Approvals", self.approvals),
             ("Cancel", self.cancel),
             ("Session resume", self.resume),
+            ("Reviewed follow-up", self.follow_up),
             ("Session fork", self.session_fork),
             ("Native subagents", self.subagents),
             ("Agent-managed worktrees", self.native_worktrees),

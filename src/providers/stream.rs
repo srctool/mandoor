@@ -1,7 +1,7 @@
 //! Decoder for isolated read-only adapter trials. No process launch, permission
 //! grants or session resume. Only the final result is eligible for a handoff.
 use super::Provider;
-use crate::engine::TokenUsage;
+use crate::{adapter::Interaction, engine::TokenUsage};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::io::{BufRead, Read};
@@ -24,9 +24,16 @@ enum Event {
         subtype: String,
         session_id: String,
         model: String,
+        cwd: Option<std::path::PathBuf>,
+        #[serde(rename = "permissionMode")]
+        permission_mode: Option<String>,
         tools: Option<Vec<serde_json::Value>>,
         mcp_servers: Option<Vec<serde_json::Value>>,
         plugins: Option<Vec<serde_json::Value>>,
+        agents: Option<Vec<serde_json::Value>>,
+        slash_commands: Option<Vec<serde_json::Value>>,
+        hooks: Option<Vec<serde_json::Value>>,
+        skills: Option<Vec<serde_json::Value>>,
     },
     Text {
         text: String,
@@ -37,6 +44,19 @@ enum Event {
         parent_tool_use_id: Option<String>,
         error: Option<serde_json::Value>,
     },
+    ControlRequest {
+        request: Control,
+    },
+    ToolUse {
+        name: Option<String>,
+    },
+    ToolResult,
+    #[serde(alias = "request_user_input", alias = "user_input_request")]
+    InputRequest,
+    #[serde(alias = "permission_request", alias = "request_approval")]
+    ApprovalRequest,
+    #[serde(alias = "file_changed")]
+    FileChange,
     Result {
         session_id: String,
         error: Option<serde_json::Value>,
@@ -53,6 +73,12 @@ enum Event {
 }
 
 #[derive(Deserialize)]
+struct Control {
+    subtype: String,
+    tool_name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Message {
     role: String,
     content: Vec<Block>,
@@ -60,7 +86,15 @@ struct Message {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Block {
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    #[serde(alias = "server_tool_use")]
+    ToolUse {
+        name: Option<String>,
+    },
+    ToolResult,
+    FileChange,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +125,16 @@ fn valid_id(id: &str) -> bool {
 pub fn read(
     provider: Provider,
     expected: &str,
+    input: impl BufRead,
+    seen: impl FnMut(Option<&str>) -> Result<()>,
+) -> Result<Answer> {
+    read_in(provider, expected, None, input, seen)
+}
+
+pub(crate) fn read_in(
+    provider: Provider,
+    expected: &str,
+    workspace: Option<&std::path::Path>,
     mut input: impl BufRead,
     mut seen: impl FnMut(Option<&str>) -> Result<()>,
 ) -> Result<Answer> {
@@ -120,10 +164,20 @@ pub fn read(
                 subtype,
                 session_id,
                 model: selected,
+                cwd,
+                permission_mode,
                 tools,
                 mcp_servers,
                 plugins,
+                agents,
+                slash_commands,
+                hooks,
+                skills,
             } => {
+                ensure!(
+                    !subtype.starts_with("hook_"),
+                    "Unexpected Claude Code hook event"
+                );
                 ensure!(
                     session.is_none() && subtype == "init",
                     "Unexpected provider initialization"
@@ -141,10 +195,37 @@ pub fn read(
                     Some(list) => list.is_empty(),
                     None => provider == Provider::Hermes,
                 };
+                // A trial checks its full inventory before reporting a session.
+                // Plain stream decoding alone never authorizes execution.
+                let absent_or_empty = |values: Option<Vec<serde_json::Value>>| match values {
+                    Some(list) => list.is_empty(),
+                    None => workspace.is_none(),
+                };
                 ensure!(
-                    clean(tools) && clean(mcp_servers) && plugins.is_none_or(|p| p.is_empty()),
+                    clean(tools) && clean(mcp_servers) && absent_or_empty(plugins),
                     "Unexpected tools, plugins or MCP servers"
                 );
+                ensure!(
+                    absent_or_empty(hooks)
+                        && absent_or_empty(skills)
+                        && absent_or_empty(agents)
+                        && absent_or_empty(slash_commands),
+                    "Unverified provider hooks, skills, agents or commands"
+                );
+                if let Some(workspace) = workspace {
+                    // The CLI supplies this string. Never resolve a path from
+                    // the stream or open a file to check where it points.
+                    let reported = cwd.as_deref().context("Missing Claude Code workspace")?;
+                    ensure!(
+                        crate::platform::command_path(reported)?
+                            == crate::platform::command_path(workspace)?,
+                        "Unexpected Claude Code workspace"
+                    );
+                    ensure!(
+                        permission_mode.as_deref() == Some("dontAsk"),
+                        "Unexpected Claude Code permission mode"
+                    );
+                }
                 ensure!(selected == expected, "Unexpected provider model");
                 seen(Some(session_id.as_str()).filter(|id| !id.is_empty()))?;
                 model = selected;
@@ -157,6 +238,21 @@ pub fn read(
                 );
                 seen(None)?;
             }
+            Event::ControlRequest { request } => {
+                ensure!(
+                    request.subtype == "can_use_tool",
+                    "Unsupported provider control request"
+                );
+                if Interaction::tool(request.tool_name.as_deref()) == Interaction::InputRequest {
+                    bail!(Interaction::InputRequest);
+                }
+                bail!(Interaction::ApprovalRequest);
+            }
+            Event::ToolUse { name } => bail!(Interaction::tool(name.as_deref())),
+            Event::ToolResult => bail!(Interaction::ToolUse),
+            Event::InputRequest => bail!(Interaction::InputRequest),
+            Event::ApprovalRequest => bail!(Interaction::ApprovalRequest),
+            Event::FileChange => bail!(Interaction::FileChange),
             Event::Assistant {
                 session_id,
                 message,
@@ -169,13 +265,17 @@ pub fn read(
                         && error.is_none()
                         && parent_tool_use_id.is_none()
                         && message.role == "assistant"
-                        && !message.content.is_empty()
-                        && message
-                            .content
-                            .iter()
-                            .all(|Block::Text { text }| !text.is_empty()),
+                        && !message.content.is_empty(),
                     "Unexpected assistant message"
                 );
+                for block in message.content {
+                    match block {
+                        Block::Text { text } => ensure!(!text.is_empty(), "Empty assistant text"),
+                        Block::ToolUse { name } => bail!(Interaction::tool(name.as_deref())),
+                        Block::ToolResult => bail!(Interaction::ToolUse),
+                        Block::FileChange => bail!(Interaction::FileChange),
+                    }
+                }
                 seen(None)?;
             }
             Event::Result {
@@ -200,6 +300,12 @@ pub fn read(
                     error.is_none() && is_error != Some(true) && replay_gap != Some(true),
                     "Unsuccessful or interrupted provider result"
                 );
+                if permission_denials
+                    .as_ref()
+                    .is_some_and(|items| !items.is_empty())
+                {
+                    bail!(Interaction::ApprovalRequest);
+                }
                 let (text, usage) = match provider {
                     Provider::Claude => {
                         ensure!(
@@ -270,6 +376,37 @@ mod tests {
     const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"fixture-1","model":"lab-model","tools":[],"mcp_servers":[]}"#;
     const CLAUDE: &str = r#"{"type":"result","subtype":"success","session_id":"fixture-1","is_error":false,"result":"Final response","usage":{"input_tokens":45,"output_tokens":7,"cache_read_input_tokens":11},"permission_denials":[]}"#;
     const HERMES: &str = r#"{"type":"result","session_id":"fixture-1","exit_code":0,"text":"Final response","tokens":{"input":45,"output":7,"cache_read":11}}"#;
+
+    #[test]
+    fn claude_trial_requires_explicit_empty_discovery_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut init: serde_json::Value = serde_json::from_str(INIT).unwrap();
+        init["cwd"] = serde_json::json!(dir.path());
+        init["permissionMode"] = "dontAsk".into();
+        let fields = ["plugins", "skills", "hooks", "agents", "slash_commands"];
+        for field in fields {
+            init[field] = serde_json::json!([]);
+        }
+        let inspect = |event: &serde_json::Value| {
+            let stream = format!("{event}\n{CLAUDE}\n");
+            super::read_in(
+                Claude,
+                "lab-model",
+                Some(dir.path()),
+                stream.as_bytes(),
+                |_| Ok(()),
+            )
+        };
+        assert!(inspect(&init).is_ok());
+        for field in fields {
+            let mut copy = init.clone();
+            copy.as_object_mut().unwrap().remove(field);
+            assert!(inspect(&copy).is_err(), "{field}");
+            copy[field] = serde_json::json!(["PRIVATE"]);
+            let error = inspect(&copy).unwrap_err();
+            assert!(!format!("{error:#}").contains("PRIVATE"));
+        }
+    }
 
     #[test]
     fn split_frames_retain_only_the_final_answer_and_usage() {

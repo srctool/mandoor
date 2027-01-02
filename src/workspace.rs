@@ -4,12 +4,13 @@ mod checks;
 mod drift;
 mod reviews;
 use crate::{
+    base_check::{self, BaseChange},
     engine::*,
     paths::Paths,
     worktree::{self, Merge, Tree},
 };
 use anyhow::{Context, Result, anyhow};
-pub use checks::check_merge;
+pub use checks::{check_base, check_merge};
 use std::{collections::BTreeMap, path::PathBuf, thread, time::Duration};
 
 const CHECK_LIMIT: Duration = Duration::from_secs(600);
@@ -25,6 +26,7 @@ enum Step {
         role: String,
         pause: Duration,
     },
+    Blocked(String),
     /// Return a killed worker's merge to the last good revision.
     Undo,
     Steps {
@@ -34,6 +36,11 @@ enum Step {
     Merge {
         head: String,
         check: Option<String>,
+    },
+    /// The failed check again, on the base of the task.
+    CheckBase {
+        command: String,
+        runs: usize,
     },
     Remove,
     Discard {
@@ -52,6 +59,7 @@ enum Done {
     Created,
     Edited { head: String, files: Vec<String> },
     Merged(Merge),
+    BaseChecked(worktree::Run),
     Undone,
     NotUndone(String),
     Removed,
@@ -108,9 +116,12 @@ pub(crate) fn jobs(state: &State) -> Vec<Job> {
                     },
                 },
                 // One merge at a time keeps the last good revision known.
-                (_, Some(head)) if combined.merging == Some(w.id) => Step::Merge {
-                    head: head.clone(),
-                    check: combined.check.clone(),
+                (_, Some(head)) if combined.merging == Some(w.id) => match state.check_inputs(w) {
+                    Ok(()) => Step::Merge {
+                        head: head.clone(),
+                        check: combined.check.clone(),
+                    },
+                    Err(error) => Step::Blocked(error.to_string()),
                 },
                 _ if workspace.place == Place::Removing
                     || (finished && workspace.merged && workspace.place == Place::Open) =>
@@ -121,7 +132,13 @@ pub(crate) fn jobs(state: &State) -> Vec<Job> {
             };
             add(Some(w.id), step, &workspace.base);
         }
-        if finished && combined.place == Place::Open {
+        if combined.base_check.step != base_check::Step::Idle
+            && let Some(command) = combined.check.clone()
+        {
+            let runs = combined.base_check.runs.len();
+            let step = Step::CheckBase { command, runs };
+            add(None, step, &combined.repository.base);
+        } else if finished && combined.place == Place::Open {
             add(None, Step::Remove, &combined.repository.base);
         }
     }
@@ -173,6 +190,7 @@ impl Job {
         let (task, worker) = self.key;
         let tree = tree(paths, task, worker);
         match self.step {
+            Step::Blocked(reason) => Err(anyhow!(reason)),
             Step::Create { from } => {
                 let from = from.as_ref().unwrap_or(&self.base);
                 worktree::create(&self.root, &tree, from).map(|()| Done::Created)
@@ -193,6 +211,7 @@ impl Job {
                 |()| Ok(Done::Undone),
             ),
             Step::Merge { check: Some(_), .. } => checks::supervise(&self, paths).map(Done::Merged),
+            Step::CheckBase { .. } => Ok(Done::BaseChecked(checks::supervise_base(&self, paths))),
             Step::Merge { head, check: None } => {
                 let combined = self::tree(paths, task, None);
                 let title = format!("Combine {}", tree.branch);
@@ -240,6 +259,13 @@ impl Pool {
                 crate::logs::note(format_args!(
                     "Cannot stop the check of worker {worker}: {err:#}"
                 ));
+            }
+            if let Step::CheckBase { .. } = job.step
+                && let Some(combined) = &state.tasks[&job.key.0].combined
+                && combined.base_check.step == base_check::Step::Stopping
+                && let Err(err) = checks::ask_to_stop_base(paths, job.key.0)
+            {
+                crate::logs::note(format_args!("Cannot stop the base check: {err:#}"));
             }
             let busy = self
                 .jobs
@@ -290,6 +316,10 @@ impl Engine {
     fn git_finished(&mut self, key: Key, result: Result<Done>, now: u64) -> Result<()> {
         let Some(id) = key.1 else {
             let place = match result {
+                Ok(Done::BaseChecked(run)) => {
+                    let change = BaseChange::Finished(run);
+                    return self.record(now, Change::BaseCheck(key.0, change));
+                }
                 Ok(_) => Place::Removed,
                 Err(err) => Place::Kept(format!("{err:#}")),
             };
@@ -329,6 +359,12 @@ impl Engine {
             Ok(Done::Merged(Merge::Conflict(files))) if merging => {
                 workspace.blocked = Some(format!("Conflicts in {}", files.join(", ")));
                 self.record(now, Change::Workspace(id, workspace))
+            }
+            Ok(Done::Merged(Merge::Failed(failure))) if merging => {
+                workspace.blocked = Some(failure.run.text());
+                self.record(now, Change::CheckFailed(id, *failure))?;
+                self.record(now, Change::Workspace(id, workspace))?;
+                self.schedule(now)
             }
             Ok(Done::Merged(Merge::Rejected(reason))) if merging => {
                 workspace.blocked = Some(reason);

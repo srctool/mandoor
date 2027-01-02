@@ -1,7 +1,12 @@
 //! Context and corrections for workers that are already running. An update is
 //! saved before it is sent, goes only to the sessions the user reviewed, and
 //! is never sent twice. It approves nothing and answers no request.
-use crate::{config, engine::*};
+use crate::{
+    attachments::{self, Attachment},
+    config,
+    engine::*,
+    paths::Paths,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -13,6 +18,21 @@ const MAX_UPDATES: usize = 100;
 /// The mock confirms a receipt after this long.
 const RECEIPT: u64 = 600;
 
+fn validate_attachments(items: &[Attachment]) -> Result<()> {
+    ensure!(
+        items.len() <= attachments::MAX_COUNT,
+        "Too many attachments"
+    );
+    for (i, item) in items.iter().enumerate() {
+        item.validate()?;
+        ensure!(
+            !items[..i].iter().any(|a| a.sha256 == item.sha256),
+            "Duplicate attachment"
+        );
+    }
+    Ok(())
+}
+
 /// What the user wrote, and for whom.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
@@ -22,6 +42,8 @@ pub struct Draft {
     pub replaces: String,
     pub text: String,
     pub references: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 /// Why finished work stays out of the combined branch.
 pub(crate) const UNCORRECTED: &str = "This work ended without confirming your correction, so it may still follow the old instruction. Send the correction to the new attempt";
@@ -36,6 +58,9 @@ pub struct Recipient {
 /// Exactly what each recipient gets. The runtime builds it again to send it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
+    /// Two windows can review the same task. Only the first send may use
+    /// this position, including after the runtime has been restarted.
+    pub previous_update: Option<Id>,
     pub draft: Draft,
     pub recipients: Vec<Recipient>,
     pub message: String,
@@ -47,6 +72,8 @@ pub enum Receipt {
     /// The intended session has it. This says nothing about its work.
     Acknowledged,
     Failed,
+    /// The immutable copy could no longer be verified before delivery.
+    AttachmentUnavailable,
     /// Sent, but the answer was lost. It is not sent again.
     Unconfirmed,
 }
@@ -57,6 +84,7 @@ impl Receipt {
             Self::Sent => "Sent",
             Self::Acknowledged => "Acknowledged",
             Self::Failed => "Failed",
+            Self::AttachmentUnavailable => "Attachment unavailable",
             Self::Unconfirmed => "Unconfirmed",
         }
     }
@@ -65,7 +93,10 @@ impl Receipt {
     }
     fn can_become(self, next: Self) -> bool {
         match self {
-            Self::Queued => matches!(next, Self::Sent | Self::Failed),
+            Self::Queued => matches!(
+                next,
+                Self::Sent | Self::Failed | Self::AttachmentUnavailable
+            ),
             Self::Sent => matches!(next, Self::Acknowledged | Self::Unconfirmed),
             _ => false,
         }
@@ -84,6 +115,8 @@ pub struct Update {
     pub correction: bool,
     pub message: String,
     pub deliveries: Vec<Delivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 /// The user paused this worker. Its slot and worktree stay reserved.
@@ -246,6 +279,7 @@ impl State {
             "This task already has {MAX_UPDATES} updates"
         );
         ensure!(!draft.workers.is_empty(), "Choose who receives this update");
+        validate_attachments(&draft.attachments)?;
         let mut recipients = vec![];
         for id in &draft.workers {
             ensure!(
@@ -258,6 +292,12 @@ impl State {
                 "{} #{id} cannot receive updates while it runs. {} has no live input, so nothing was sent",
                 w.config.name,
                 crate::providers::label(&w.config.adapter)
+            );
+            ensure!(
+                draft.attachments.is_empty() || w.config.can().attachments,
+                "{} #{} cannot receive attachments",
+                w.config.name,
+                w.id
             );
             ensure!(
                 w.can_steer(),
@@ -293,16 +333,21 @@ impl State {
             "The update with its files exceeds 256 KiB"
         );
         Ok(Review {
+            previous_update: task.updates.last().map(|u| u.id),
             draft,
             recipients,
             message,
         })
     }
     pub(crate) fn apply_update(&mut self, task: Id, update: &Update) -> Result<()> {
+        validate_attachments(&update.attachments)?;
+        let mut recipients = std::collections::BTreeSet::new();
         for d in &update.deliveries {
             let w = self.worker(d.to.worker)?;
             ensure!(
-                w.task == task
+                recipients.insert(w.id)
+                    && (update.attachments.is_empty() || w.config.can().attachments)
+                    && w.task == task
                     && w.session == d.to.session
                     && w.can_steer()
                     && d.receipt == Receipt::Queued,
@@ -388,8 +433,20 @@ impl State {
 }
 impl Engine {
     pub(crate) fn send_update(&mut self, review: Review, now: u64) -> Result<()> {
+        ensure!(
+            self.state
+                .tasks
+                .get(&review.draft.task)
+                .context("Task not found")?
+                .updates
+                .last()
+                .map(|u| u.id)
+                == review.previous_update,
+            "Another update was sent. Review the update again."
+        );
         let update = Update {
             id: self.state.revision + 1,
+            attachments: review.draft.attachments,
             at: now,
             correction: !review.draft.replaces.trim().is_empty(),
             message: review.message,
@@ -406,22 +463,39 @@ impl Engine {
         self.record(now, Change::Steered(review.draft.task, Box::new(update)))
     }
     /// One step per worker and call, oldest update first.
-    pub(crate) fn deliver_updates(&mut self, now: u64) -> Result<()> {
+    pub(crate) fn deliver_updates(&mut self, now: u64, paths: Option<&Paths>) -> Result<()> {
         let mut steps = vec![];
         for task in self.state.tasks.values() {
             let mut busy = std::collections::BTreeSet::new();
             for update in &task.updates {
+                // Check once per update on this tick, only if a queued
+                // recipient is ready. Never open a copy while replaying.
+                let mut available = None;
                 for d in update.deliveries.iter().filter(|d| d.receipt.open()) {
                     let w = &self.state.workers[&d.to.worker];
                     // Work without a live session gets it once it has one.
                     if !busy.insert(w.id)
                         || matches!(w.status(), Status::Queued | Status::Interrupted)
+                        // A Git worker has no session until worktree creation
+                        // finishes. Slow Git must not consume its receipt window.
+                        || (w.status() == Status::Starting && w.workspace.is_some())
                         || (w.hold.is_some() && d.receipt == Receipt::Queued)
                     {
                         continue;
                     }
                     let next = match d.receipt {
-                        Receipt::Queued => Receipt::Sent,
+                        Receipt::Queued => {
+                            if *available.get_or_insert_with(|| {
+                                update.attachments.is_empty()
+                                    || paths.is_some_and(|p| {
+                                        attachments::verify(p, &update.attachments).is_ok()
+                                    })
+                            }) {
+                                Receipt::Sent
+                            } else {
+                                Receipt::AttachmentUnavailable
+                            }
+                        }
                         _ if now.saturating_sub(d.at) >= RECEIPT => Receipt::Acknowledged,
                         _ => continue,
                     };
@@ -523,5 +597,75 @@ impl Engine {
             })
             .collect();
         lost.into_iter().try_for_each(|step| self.record(now, step))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Assignment, worktree::Repository};
+
+    #[test]
+    fn a_slow_worktree_cannot_acknowledge_an_update_before_it_exists() {
+        let (_dir, paths, coordinator, mut engine, projects) =
+            crate::journal::tests::lab(&[Scenario::Pause]);
+        let project = projects[0];
+        let first = *engine.state.tasks.keys().next().unwrap();
+        engine.cancel(first, 2).unwrap();
+        let task = engine
+            .submit(
+                &coordinator,
+                crate::engine::Draft {
+                    project,
+                    description: "Slow checkout".into(),
+                    work: vec![Work {
+                        scenario: Scenario::Edit,
+                        assignment: Assignment {
+                            role: "qa".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                    repository: Some(Repository {
+                        root: engine.state.projects[&project].root.clone(),
+                        base: "a".repeat(40),
+                    }),
+                    ..Default::default()
+                },
+                3,
+            )
+            .unwrap();
+        let worker = task * 100;
+        let review = engine
+            .state
+            .review_update(Draft {
+                task,
+                workers: vec![worker],
+                text: "Wait for the workspace".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.commit(&paths, |e| e.send_update(review, 4)).unwrap();
+        let receipt = |e: &Engine| e.state.tasks[&task].updates[0].deliveries[0].receipt;
+        // No worktree callback, even though many mock receipt periods elapsed.
+        engine.tick(5).unwrap();
+        engine.tick(60_000).unwrap();
+        assert_eq!(receipt(&engine), Receipt::Queued);
+        let mut engine = Engine::load(&paths).unwrap();
+        assert_eq!(engine.state.workers[&worker].status(), Status::Starting);
+        assert_eq!(receipt(&engine), Receipt::Queued);
+        engine
+            .transition(worker, 60_001, Status::Running, "Worktree ready", None)
+            .unwrap();
+        engine.tick(60_001).unwrap();
+        assert_eq!(receipt(&engine), Receipt::Sent);
+        assert!(crate::workspace::jobs(&engine.state).is_empty());
+        engine.pause(task, Some(worker), 60_002).unwrap();
+        engine.confirm_pauses(60_003, |_, _| false).unwrap();
+        engine.tick(70_000).unwrap();
+        assert_eq!(receipt(&engine), Receipt::Acknowledged);
+        assert!(crate::workspace::jobs(&engine.state).is_empty());
+        engine.unpause(task, Some(worker), 70_001).unwrap();
+        assert_eq!(crate::workspace::jobs(&engine.state).len(), 1);
     }
 }

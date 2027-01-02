@@ -1,6 +1,6 @@
 //! Suggests an enabled, more fitting role from files in the folder that a work
 //! item changes. It only looks for names the coordinator or project declared,
-//! reads no content, and never changes an assignment by itself.
+//! optionally verifies a manifest and never changes an assignment by itself.
 use crate::{
     config::{Coordinator, Project},
     engine::Work,
@@ -28,7 +28,8 @@ pub(crate) fn suggest(project: &Project, c: &Coordinator, work: &[Work]) -> Vec<
         .filter_map(|id| {
             let role = project.role(c, &id).ok()?.0;
             let path = project.lineage(c, &id).ok()?;
-            (!role.special.files.is_empty()).then_some((id, role, path))
+            (!role.special.files.is_empty() || role.special.requires.is_some())
+                .then_some((id, role, path))
         })
         .collect();
     let find = |item: &Work| {
@@ -41,9 +42,13 @@ pub(crate) fn suggest(project: &Project, c: &Coordinator, work: &[Work]) -> Vec<
                     // A tester stays a tester, whatever the module contains.
                     .filter(|(_, _, path)| path[0] == assigned[0])
                     .filter_map(|signal| {
+                        if let Some(tech) = signal.1.special.requires {
+                            let evidence = crate::evidence::inspect(&project.root, dir, tech)?;
+                            return Some((signal, evidence.file));
+                        }
                         let file = signal.1.special.files.iter().find_map(|file| {
                             let file = dir.join(file);
-                            project.root.join(&file).is_file().then_some(file)
+                            crate::evidence::visible(&project.root, &file).then_some(file)
                         })?;
                         Some((signal, file))
                     })

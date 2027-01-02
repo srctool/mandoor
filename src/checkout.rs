@@ -51,7 +51,33 @@ pub fn check_url(url: &str) -> Result<()> {
 }
 
 pub(crate) fn git(args: &[&str], dir: &Path, timeout: Duration) -> Result<String> {
+    let bytes = run_git(args, dir, timeout, None)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+/// Read exact bytes for a local revision comparison. Preserve whitespace,
+/// NUL-separated paths and a bounded output size even for a very large diff.
+pub(crate) fn git_review(args: &[&str], dir: &Path, limit: usize) -> Result<Vec<u8>> {
+    run_git(args, dir, Duration::from_secs(4), Some(limit))
+}
+
+fn run_git(
+    args: &[&str],
+    dir: &Path,
+    timeout: Duration,
+    review_limit: Option<usize>,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
     let mut cmd = Command::new("git");
+    if review_limit.is_some() {
+        cmd.args(["--no-pager", "--no-replace-objects", "--literal-pathspecs"])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    }
     cmd.current_dir(dir)
         // A repository must not run programs on this computer while it is read.
         .args(["-c", "core.hooksPath=/dev/null"])
@@ -80,19 +106,30 @@ pub(crate) fn git(args: &[&str], dir: &Path, timeout: Duration) -> Result<String
     }
     let mut child = cmd.spawn().context("Install Git to use a repository")?;
     // A long answer would otherwise fill the pipe and stop Git.
-    let mut stdout = child.stdout.take().context("Missing Git output")?;
+    let stdout = child.stdout.take().context("Missing Git output")?;
     let output = std::thread::spawn(move || {
         let mut bytes = vec![];
-        std::io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes)
+        let max = review_limit.map_or(u64::MAX, |n| n as u64 + 1);
+        stdout.take(max).read_to_end(&mut bytes).map(|_| bytes)
     });
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "Git exited unsuccessfully");
+            if review_limit.is_none() {
+                ensure!(status.success(), "Git exited unsuccessfully");
+            }
             let bytes = output
                 .join()
                 .map_err(|_| anyhow::anyhow!("Cannot read Git output"))??;
-            return Ok(String::from_utf8_lossy(&bytes).trim().to_owned());
+            ensure!(
+                review_limit.is_none_or(|n| bytes.len() <= n),
+                "The comparison exceeds the local preview limit."
+            );
+            ensure!(
+                status.success(),
+                "Git could not compare the recorded commits."
+            );
+            return Ok(bytes);
         }
         if Instant::now() >= deadline {
             let _ = child.kill();

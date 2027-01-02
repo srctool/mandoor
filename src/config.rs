@@ -163,6 +163,8 @@ struct Manifest {
     /// By role ID. Older versions ignore it and use each role on its own.
     #[serde(default)]
     specializations: BTreeMap<String, Specialization>,
+    #[serde(default)]
+    resources: crate::workflow::Resources,
 }
 /// What makes a role a narrower form of another one.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,9 +176,16 @@ pub struct Specialization {
     /// Files such as `project.godot` that suggest this role for their folder.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<PathBuf>,
+    /// Only suggest the role when the manifest confirms this technology.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires: Option<crate::evidence::Technology>,
 }
 impl Specialization {
     fn validate(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.requires.is_none() || self.files.is_empty(),
+            "Choose either files or requires for {id}"
+        );
         ensure!(
             self.files.len() <= 16
                 && self.files.iter().all(|file| {
@@ -202,8 +211,14 @@ pub struct Coordinator {
     pub root: PathBuf,
     pub name: String,
     pub shared: String,
+    #[serde(default)]
+    shared_sources: Vec<ContextSource>,
+    #[serde(default)]
+    workers_dir: PathBuf,
     pub roles: BTreeMap<String, Role>,
     pub agents: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub catalog: crate::workflow::Catalog,
     #[serde(default)]
     pub policy: Restrictions,
 }
@@ -227,6 +242,9 @@ fn inside(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 pub fn read_reference(root: &Path, relative: &Path) -> Result<String> {
     let path = inside(root, relative)?;
+    read_text(&path, relative)
+}
+fn read_text(path: &Path, relative: &Path) -> Result<String> {
     let info = path.metadata()?;
     ensure!(
         info.is_file() && info.len() <= 512 * 1024,
@@ -311,14 +329,20 @@ impl Coordinator {
             root: root.clone(),
             name: manifest.name,
             policy: manifest.policy,
+            workers_dir: manifest.workers_dir.clone(),
             ..Self::default()
         };
         for file in manifest.rules.into_iter().chain([manifest.instructions]) {
+            let start = result.shared.len();
             result.shared.push_str(&format!(
                 "## {}\n{}\n",
                 file.display(),
                 read_reference(&root, &file)?
             ));
+            result.shared_sources.push(ContextSource {
+                label: format!("Coordinator / {}", file.display()),
+                bytes: result.shared.len() - start,
+            });
         }
         for profile in manifest.agents {
             ensure!(
@@ -386,8 +410,11 @@ impl Coordinator {
         }
         let project = Project::default();
         for id in result.roles.keys() {
-            project.lineage(&result, id)?;
+            project
+                .lineage(&result, id)
+                .map_err(|e| anyhow::anyhow!("coordinator.yaml · {id}: {e:#}"))?;
         }
+        result.catalog = crate::workflow::Catalog::load(&result, manifest.resources)?;
         Ok(result)
     }
 }
@@ -489,12 +516,26 @@ pub struct Project {
     /// Only newly launched simulations inherit this optional deadline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mock_reply_timeout_seconds: Option<std::num::NonZeroU32>,
+    /// Prefills the token budget of a new Task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    /// Short hashes of the coordinator's rules when this was saved, by role. The
+    /// empty name stands for the rules of every worker.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, String>,
+    /// The highest level a task may choose. None keeps the usual behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<crate::autonomy::Level>,
     pub context: String,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub writes: Policy,
     pub references: Vec<PathBuf>,
     pub overrides: BTreeMap<String, WorkerSettings>,
+    /// The coordinator's roles this project uses. None is a project from an
+    /// earlier version, where each role is on until it is turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<BTreeSet<String>>,
     pub local: BTreeMap<String, LocalRole>,
     pub defaults: Vec<String>,
     /// Where the result must run.
@@ -513,6 +554,9 @@ pub struct Project {
 #[derive(PartialEq, Eq, Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Assignment {
+    /// Runtime-wide names, not paths or commands. Acquire all or none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclusive: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     pub role: String,
@@ -522,8 +566,51 @@ pub struct Assignment {
     /// Project files named in the prompt.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<PathBuf>,
+    /// Files that earlier work creates. They cannot be read before the start.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub planned: Vec<String>,
     pub writes: Policy,
 }
+/// A contribution measured when the instruction text is assembled. A
+/// zero-byte entry is a duplicate reference already included above.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSource {
+    pub label: String,
+    pub bytes: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Trace {
+    pub sources: Vec<ContextSource>,
+}
+
+impl Trace {
+    pub fn add(&mut self, label: impl Into<String>, bytes: usize) {
+        if bytes > 0 {
+            self.sources.push(ContextSource {
+                label: label.into(),
+                bytes,
+            });
+        }
+    }
+}
+
+/// The setting that was being resolved when a worker failed preflight.
+/// Keep routing independent of the human-readable reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssignmentField {
+    Role,
+    Agent,
+    Model,
+    Account,
+    Context,
+    Reference,
+    Scope,
+    Resources,
+    Planned,
+    Scenario,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -546,7 +633,30 @@ pub struct Resolved {
     pub sources: Sources,
 }
 
+pub(crate) const CONTEXT_LIMIT: usize = 1024 * 1024;
+
+fn check_context(bytes: usize) -> Result<()> {
+    ensure!(
+        bytes <= CONTEXT_LIMIT,
+        "Combined context exceeds 1 MiB by {} bytes. Shorten the instructions or remove optional references.",
+        bytes.saturating_sub(CONTEXT_LIMIT)
+    );
+    Ok(())
+}
+
 impl Resolved {
+    /// Budget the exact UTF-8 text. Never trim instructions to make it fit.
+    pub(crate) fn include_task(&mut self, memory: &str, criteria: &str) -> Result<()> {
+        check_context(self.context.len() + memory.len() + criteria.len())?;
+        self.context.push_str(memory);
+        self.context.push_str(criteria);
+        Ok(())
+    }
+
+    pub fn context_usage(&self) -> String {
+        format!("Context · {} of {CONTEXT_LIMIT} bytes", self.context.len())
+    }
+
     pub fn with_local_model(mut self, installations: &crate::providers::Installations) -> Self {
         if self.sources.model == Origin::Adapter
             && let Some(provider) = crate::providers::Provider::from_adapter(&self.adapter)
@@ -785,6 +895,8 @@ impl Project {
                 item.settings.clone(),
             ))
         } else {
+            let mut settings = self.overrides.get(id).cloned().unwrap_or_default();
+            settings.disabled |= (self.selected.as_ref()).is_some_and(|on| !on.contains(id));
             Ok((
                 c.roles
                     .get(id)
@@ -792,20 +904,37 @@ impl Project {
                         format!("Missing inherited role {id}. Reassign or create a local role.")
                     })?
                     .clone(),
-                self.overrides.get(id).cloned().unwrap_or_default(),
+                settings,
             ))
         }
     }
     pub fn resolve(&self, c: &Coordinator, a: &Assignment) -> Result<Resolved> {
+        self.resolve_at(c, a, &mut AssignmentField::Role, None)
+    }
+    pub(crate) fn resolve_at(
+        &self,
+        c: &Coordinator,
+        a: &Assignment,
+        field: &mut AssignmentField,
+        mut trace: Option<&mut Trace>,
+    ) -> Result<Resolved> {
+        *field = AssignmentField::Account;
         crate::accounts::validate_choice(a.account.as_deref())?;
+        *field = AssignmentField::Role;
         let (role, w) = self.role(c, &a.role)?;
-        let mut broader = self.lineage(c, &a.role)?;
-        broader.pop();
-        let broader = broader
+        let mut parents = self.lineage(c, &a.role)?;
+        parents.pop();
+        let broader = parents
             .iter()
             .map(|id| self.role(c, id))
             .collect::<Result<Vec<_>>>()?;
-        ensure!(!w.disabled, "{} is disabled in {}", role.name, self.name);
+        ensure!(
+            !w.disabled,
+            "{} is off in {}. Turn it on under Workers in the project settings.",
+            role.name,
+            self.name
+        );
+        *field = AssignmentField::Agent;
         let (agent, agent_source) = [
             (a.agent.as_ref(), Origin::Assignment),
             (w.agent.as_ref(), Origin::Worker),
@@ -876,48 +1005,91 @@ impl Project {
                 write_source = origin;
             }
         }
+        *field = AssignmentField::Model;
         if model.trim().is_empty() {
             bail!("Model cannot be blank")
         }
+        *field = AssignmentField::Reference;
         let root = self.root.canonicalize()?;
         ensure!(
             root == self.root && root.is_dir(),
             "Project path changed. Review project settings."
         );
         let mut context = c.shared.clone();
-        // From the broadest role to the selected one, each exactly once.
-        let mut parts: Vec<(String, &str, &[PathBuf])> = broader
-            .iter()
-            .map(|(r, _)| {
-                let label = format!("Coordinator role / {}", r.name);
-                (label, r.instructions.as_str(), &[][..])
-            })
-            .collect();
-        parts.push(("Coordinator role".into(), &role.instructions, &[]));
-        parts.push(("Project".into(), &self.context, &self.references));
-        let targets = self.platforms.join(", ");
-        parts.push(("Target platforms".into(), &targets, &[]));
-        parts.extend(broader.iter().map(|(r, w)| {
-            let label = format!("Project worker / {}", r.name);
-            (label, w.instructions.as_str(), w.references.as_slice())
-        }));
-        parts.push(("Project worker".into(), &w.instructions, &w.references));
-        parts.push(("Assignment".into(), &a.instructions, &a.references));
-        for (label, body, refs) in parts {
-            if !body.is_empty() {
-                context.push_str(&format!("\n## {label}\n{body}\n"));
-            }
-            for file in refs {
-                context.push_str(&format!(
-                    "\n## {label} / {}\n{}\n",
-                    file.display(),
-                    read_reference(&root, file)?
-                ));
-            }
-            ensure!(
-                context.len() <= 1024 * 1024,
-                "Combined context exceeds 1 MiB"
+        if let Some(t) = trace.as_deref_mut() {
+            t.sources.clone_from(&c.shared_sources);
+        }
+        let mut included = BTreeSet::new();
+        // Record origin at assembly time. A heading inside a file is
+        // content, never evidence of where that file came from.
+        let mut append =
+            |label: &str, body: &str, refs: &[PathBuf], role_id: Option<&str>| -> Result<()> {
+                *field = AssignmentField::Context;
+                if !body.is_empty() {
+                    let start = context.len();
+                    context.push_str(&format!("\n## {label}\n{body}\n"));
+                    if let Some(t) = trace.as_deref_mut() {
+                        let source = match role_id {
+                            Some(id) => format!(
+                                "{label} · {}",
+                                c.workers_dir.join(format!("{id}.md")).display()
+                            ),
+                            None => label.to_string(),
+                        };
+                        t.add(source, context.len() - start);
+                    }
+                }
+                check_context(context.len())?;
+                for file in refs {
+                    *field = AssignmentField::Reference;
+                    let path = inside(&root, file)?;
+                    let start = context.len();
+                    if included.insert(path.clone()) {
+                        context.push_str(&format!(
+                            "\n## {label} / {}\n{}\n",
+                            file.display(),
+                            read_text(&path, file)?
+                        ));
+                    }
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.sources.push(ContextSource {
+                            label: format!("{label} / {}", file.display()),
+                            bytes: context.len() - start,
+                        });
+                    }
+                    *field = AssignmentField::Context;
+                    check_context(context.len())?;
+                }
+                Ok(())
+            };
+        // Preserve precedence and byte-for-byte compatibility with old reviews.
+        for (id, (r, _)) in parents.iter().zip(&broader) {
+            append(
+                &format!("Coordinator role / {}", r.name),
+                &r.instructions,
+                &[],
+                Some(id),
+            )?;
+        }
+        append("Coordinator role", &role.instructions, &[], Some(&a.role))?;
+        append("Project", &self.context, &self.references, None)?;
+        append("Target platforms", &self.platforms.join(", "), &[], None)?;
+        for (r, w) in &broader {
+            append(
+                &format!("Project worker / {}", r.name),
+                &w.instructions,
+                &w.references,
+                None,
+            )?;
+        }
+        append("Project worker", &w.instructions, &w.references, None)?;
+        append("Assignment", &a.instructions, &a.references, None)?;
+        if !a.planned.is_empty() {
+            let text = format!(
+                "Earlier work in this task creates these files. Read them in your workspace before you start: {}",
+                a.planned.join(", ")
             );
+            append("Planned inputs", &text, &[], None)?;
         }
         Ok(Resolved {
             account,

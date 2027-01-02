@@ -4,6 +4,11 @@ use crate::engine::{Id, State, Status, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(any(windows, target_os = "linux", test))]
+mod playback;
+#[cfg(any(windows, target_os = "linux"))]
+pub use playback::Player;
+
 /// At least this much time passes between two sounds.
 pub const GAP: u64 = 2_000;
 /// How long a request stays unanswered before each reminder.
@@ -61,6 +66,11 @@ impl Event {
     }
     /// A short mono WAV file. Made here, so no recording needs a license.
     pub fn wav(self) -> Vec<u8> {
+        self.wav_at_volume(100)
+    }
+    /// Adjust the samples only. Never change the user's output device volume.
+    fn wav_at_volume(self, volume: u8) -> Vec<u8> {
+        let gain = f32::from(volume.min(100)) / 100.;
         let at = |ms: u32| (RATE * ms / 1000) as usize;
         let notes = self.notes();
         let length = notes.iter().map(|(_, from, ms)| at(from + ms)).max();
@@ -94,7 +104,7 @@ impl Event {
         file.extend(b"data");
         file.extend(size.to_le_bytes());
         for sample in wave {
-            let value = (sample.clamp(-1., 1.) * f32::from(i16::MAX)) as i16;
+            let value = (gain * sample.clamp(-1., 1.) * f32::from(i16::MAX)) as i16;
             file.extend(value.to_le_bytes());
         }
         file
@@ -154,6 +164,7 @@ fn look(state: &State) -> Seen {
             let request = w.progress.request.as_ref().map_or(0, |r| r.id);
             let event = match w.status() {
                 _ if w.quota_blocked() => Event::Quota,
+                _ if state.repeated_failure(w).is_some() => Event::Input,
                 Status::WaitingApproval => Event::Approval,
                 Status::WaitingInput => Event::Input,
                 Status::Interrupted => Event::Interrupted,
@@ -161,6 +172,16 @@ fn look(state: &State) -> Seen {
                 _ => continue,
             };
             seen.insert((event, w.id, request));
+        }
+        for w in state.waiting_starts(task) {
+            seen.insert((Event::Approval, w.id, 0));
+        }
+        if state.awaiting_attempt(task) {
+            seen.insert((Event::Approval, task.id, Id::from(task.attempts)));
+        }
+        if let Some(to) = state.awaiting_tokens(task) {
+            // A raise is a new question when more work waits.
+            seen.insert((Event::Approval, task.id, Id::from(u16::MAX) + to));
         }
         if state.awaiting_release(task) {
             seen.insert((Event::Approval, task.id, 0));

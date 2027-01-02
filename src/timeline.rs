@@ -1,6 +1,6 @@
 //! Turns the journal into an account of one task that reads without the raw
 //! log. It only reports what was recorded and never fills in a missing reason.
-use crate::engine::*;
+use crate::{base_check::BaseChange, engine::*};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -107,6 +107,25 @@ pub struct Timeline {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub receipts: BTreeMap<Id, Receipt>,
 }
+impl Timeline {
+    /// Actions the user allowed, by worker and in the worker's own words. They
+    /// may have run, so stopping the worker cannot take them back.
+    pub fn approved(&self) -> Vec<(Id, &str)> {
+        let allowed = |outcome| {
+            matches!(
+                outcome,
+                Outcome::ApprovalRecorded
+                    | Outcome::ApprovalConfirmed
+                    | Outcome::Reply(ReplyResult::Confirmed)
+            )
+        };
+        let receipts = self.receipts.iter().filter(|(_, r)| allowed(r.outcome));
+        receipts
+            .filter_map(|(id, _)| self.entries.iter().find(|e| e.event == *id))
+            .filter_map(|e| Some((e.worker?, e.reason.as_ref()?.text.as_str())))
+            .collect()
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub event: Id,
@@ -174,6 +193,36 @@ struct Member {
     accepted: bool,
     place: Place,
     killed: bool,
+}
+
+/// One journal event in the timeline of a task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    pub event: Id,
+    pub task: Id,
+    pub at: u64,
+    pub text: String,
+}
+/// Usually one task. An event can be missing from every timeline, for example
+/// when it only saved a project.
+pub fn find<'a>(events: &[Event], tasks: impl Iterator<Item = &'a Task>, event: Id) -> Vec<Found> {
+    let Some(last) = events.iter().position(|e| e.id == event) else {
+        return vec![];
+    };
+    let (events, at) = (&events[..=last], events[last].at);
+    tasks
+        .filter(|task| task.created <= at)
+        .filter_map(|task| {
+            let timeline = build(events, task.id);
+            let entry = timeline.entries.iter().find(|e| e.event == event)?;
+            Some(Found {
+                event,
+                task: task.id,
+                at,
+                text: entry.text.clone(),
+            })
+        })
+        .collect()
 }
 
 pub fn build(events: &[Event], task: Id) -> Timeline {
@@ -275,7 +324,10 @@ pub fn build(events: &[Event], task: Id) -> Timeline {
                 count += 1;
                 let from = &members[old].name;
                 // A retry can also replace an attempt waiting for scope consent.
-                mark(&mut bars, *old, Status::Cancelled, at);
+                let continuation = matches!(change, Change::Continued(..));
+                if !continuation {
+                    mark(&mut bars, *old, Status::Cancelled, at);
+                }
                 if matches!(event.change, Change::AccountSwitched(..)) {
                     if let Some(request) = pending.remove(old) {
                         record(request, Outcome::AccountSwitched);
@@ -318,7 +370,18 @@ pub fn build(events: &[Event], task: Id) -> Timeline {
                 add(
                     Some(id),
                     Kind::Delegation,
-                    format!("{} delegated by you to replace {from}", m.name),
+                    if continuation {
+                        format!(
+                            "{} continues from the completed answer of {from} in a fresh session",
+                            m.name
+                        )
+                    } else {
+                        let by = match change {
+                            Change::Corrected(..) => "autonomy level 4",
+                            _ => "you",
+                        };
+                        format!("{} delegated by {by} to replace {from}", m.name)
+                    },
                     Some(reason.clone()),
                     Some(m.assignment.clone()),
                 );
@@ -440,6 +503,16 @@ pub fn build(events: &[Event], task: Id) -> Timeline {
                     crate::steer::Receipt::Acknowledged => {
                         (Kind::Progress, format!("{name} received update #{update}"))
                     }
+                    crate::steer::Receipt::AttachmentUnavailable => (
+                        Kind::Problem,
+                        format!(
+                            "Update #{update} did not reach {name}. An attachment was missing or changed."
+                        ),
+                    ),
+                    crate::steer::Receipt::Failed => (
+                        Kind::Problem,
+                        format!("{name} ended before update #{update} arrived."),
+                    ),
                     _ => (
                         Kind::Problem,
                         format!(
@@ -659,6 +732,48 @@ pub fn build(events: &[Event], task: Id) -> Timeline {
                 None,
                 Kind::Progress,
                 "Summary saved to the history folder".into(),
+                None,
+                None,
+            ),
+            Change::AttemptApproved(id, limit) if *id == task => add(
+                None,
+                Kind::Decision,
+                format!(
+                    "You raised the task attempt limit from {limit} to {}",
+                    limit + 1
+                ),
+                None,
+                None,
+            ),
+            Change::BaseCheck(id, change) if *id == task => {
+                let (kind, title, detail) = match change {
+                    BaseChange::Requested => (
+                        Kind::Decision,
+                        "You asked to run the failed check on the base",
+                        None,
+                    ),
+                    BaseChange::Stopped => {
+                        (Kind::Decision, "The check on the base must stop", None)
+                    }
+                    BaseChange::Finished(run) => (
+                        Kind::Progress,
+                        "The check on the base ended",
+                        Some(run.text()),
+                    ),
+                };
+                add(None, kind, title.into(), None, detail)
+            }
+            Change::StartApproved(id) if members.contains_key(id) => add(
+                Some(*id),
+                Kind::Decision,
+                format!("You approved the start of {}", members[id].name),
+                None,
+                None,
+            ),
+            Change::BudgetRaised(id, from, to) if *id == task => add(
+                None,
+                Kind::Decision,
+                format!("You raised the token budget from {from} to {to}"),
                 None,
                 None,
             ),
@@ -908,7 +1023,22 @@ pub fn summary(state: &State, task: &Task, timeline: &Timeline, now: u64) -> Str
         .iter()
         .filter(|id| state.held(&state.workers[id]))
         .count();
-    let text = if state.awaiting_release(task) {
+    let repeated =
+        (task.workers.iter()).any(|id| state.repeated_failure(&state.workers[id]).is_some());
+    let text = if repeated {
+        format!("The project check failed twice in the same way. Waiting for you after {time}.")
+    } else if state.waiting_starts(task).next().is_some() {
+        format!("Waiting for your approval of the next start after {time}.")
+    } else if state.awaiting_attempt(task) {
+        format!(
+            "{} attempts used. Waiting for approval of another attempt after {time}.",
+            task.attempts
+        )
+    } else if let (Some(to), Some(budget)) = (state.awaiting_tokens(task), task.token_budget) {
+        format!(
+            "The next worker needs a token budget of {to} instead of {budget}. Waiting for you after {time}."
+        )
+    } else if state.awaiting_release(task) {
         format!("All work finished. Waiting for your release decision after {time}.")
     } else if let Some(w) = task
         .workers

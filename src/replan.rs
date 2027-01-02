@@ -99,6 +99,14 @@ impl State {
             .map(|c| Criterion {
                 owner: latest(c.owner),
                 verifier: latest(c.verifier),
+                output: c.output.as_ref().map(|o| crate::criteria::Output {
+                    id: o.id.clone(),
+                    consumers: o
+                        .consumers
+                        .iter()
+                        .map(|&id| latest(Some(id)).unwrap_or(id))
+                        .collect(),
+                }),
                 ..c.clone()
             })
             .collect()
@@ -269,6 +277,10 @@ impl State {
         let old = self.current_criteria(task);
         for n in 0..old.len().max(plan.criteria.len()) {
             let (before, after) = (old.get(n), plan.criteria.get(n));
+            ensure!(
+                before.and_then(|c| c.output.as_ref()) == after.and_then(|c| c.output.as_ref()),
+                "A shared output and its consumers must stay together. Start a new task to change them."
+            );
             if before == after {
                 continue;
             }
@@ -306,6 +318,11 @@ impl State {
                     check: c.check.clone(),
                     owner: place(c.owner)?,
                     verifier: place(c.verifier)?,
+                    output: c
+                        .output
+                        .as_ref()
+                        .map(|o| o.map(|id| position(*id)))
+                        .transpose()?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -345,8 +362,7 @@ impl State {
             }
             assignment.instructions = step.instructions.trim().into();
             let mut config = project.resolve(c, &assignment)?;
-            config.context.push_str(&task.memory);
-            config.context.push_str(&criteria);
+            config.include_task(&task.memory, &criteria)?;
             let scenario = old.map_or(Scenario::Complete, |w| w.scenario);
             crate::preflight::verify(&config, task.mode, scenario)?;
             ensure!(
@@ -369,6 +385,13 @@ impl State {
         }
         if task.release {
             draft.independent_review(&configs)?;
+        }
+        if let Some(limit) = task.attempt_limit {
+            let remaining = limit.saturating_sub(task.attempts);
+            let needed = plan.steps.len();
+            if needed > usize::from(remaining) {
+                differences.push(format!("Only {remaining} attempts left for {needed} queued items. Work and required checks beyond this limit will wait for your approval."));
+            }
         }
         Ok(Review {
             plan,

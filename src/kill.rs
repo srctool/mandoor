@@ -140,8 +140,7 @@ impl State {
                 let text = format!("{}\n\nCorrection: {correction}", assignment.instructions);
                 assignment.instructions = text.trim().into();
                 let mut config = self.project(w.project)?.resolve(c, &assignment)?;
-                config.context.push_str(&found.memory);
-                config.context.push_str(&w.criteria);
+                config.include_task(&found.memory, &w.criteria)?;
                 crate::preflight::verify(&config, found.mode, w.scenario)?;
                 ensure!(
                     config.writes == w.config.writes,
@@ -221,7 +220,14 @@ impl Engine {
             Some(_) => "You killed this worker",
             None => "You killed the task",
         };
+        let checking = (found.combined.as_ref())
+            .is_some_and(|c| c.base_check.step == crate::base_check::Step::Running);
         self.record(now, Change::Kill(ids, Reason::new(Author::User, why)))?;
+        if checking {
+            // It holds the lock that the undo of a merge needs.
+            let change = crate::base_check::BaseChange::Stopped;
+            self.record(now, Change::BaseCheck(task, change))?;
+        }
         self.schedule(now)
     }
     /// Each attempt starts from the newest combined revision.

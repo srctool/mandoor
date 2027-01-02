@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:objc2", "dep:objc2-app-kit", "dep:gpui-kit", "dep:async-channel", "dep:ignore", "dep:image", "dep:jiff", "dep:tray-icon", "dep:ksni", "dep:reqwest"]
+desktop = ["dep:objc2", "dep:objc2-app-kit", "dep:gpui-kit", "dep:async-channel", "dep:image", "dep:jiff", "dep:tray-icon", "dep:ksni", "dep:reqwest"]
 production = []
 
 [dependencies]
@@ -15,7 +15,7 @@ anyhow = "1"
 async-channel = { version = "2", optional = true }
 crc32fast = "1"
 gpui-kit = { version = "=1.1.0", optional = true }
-ignore = { version = "0.4", optional = true }
+ignore = "0.4"
 jiff = { version = "1.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"], optional = true }
@@ -24,6 +24,7 @@ serde-saphyr = "3.2"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 tempfile = "3"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 
 [profile.dev]
 debug = false
@@ -47,7 +48,8 @@ objc2-app-kit = { version = "0.3", optional = true, default-features = false, fe
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSDateFormatter", "NSFormatter", "NSLocale", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["UI_Notifications", "Win32_System_WinRT"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Media_Audio", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }
 uds_windows = "1.2.1"
 
 [target.'cfg(windows)'.build-dependencies]

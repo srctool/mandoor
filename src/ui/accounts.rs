@@ -38,7 +38,12 @@ impl Ui {
         self.checks.clear();
     }
 
-    pub(super) fn account_choices(&self, target: Target, cx: &Ctx) -> Option<Div> {
+    pub(super) fn account_choices(
+        &self,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Ctx,
+    ) -> Option<Div> {
         let (selected, inherited) = match target {
             Target::Project => (self.edit.account.as_deref(), None),
             Target::Role => (
@@ -81,6 +86,7 @@ impl Ui {
                 .iter()
                 .map(|a| (Some(a.id()), a.label.clone())),
         );
+        let focus = matches!(target,Target::Work(i) if self.focus_input.as_ref()==Some(&format!("account{i}")));
         let mut controls = row().flex_wrap();
         let mut found = false;
         for (i, (id, label)) in options.into_iter().enumerate() {
@@ -94,6 +100,7 @@ impl Ui {
                     cx,
                     move |ui, _| ui.select_account(target, id.clone()),
                 )
+                .when(focus && i == 0, |b| review::focus_group(b, window, cx))
                 .aria_toggled(choice(active)),
             );
         }

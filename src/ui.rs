@@ -1,28 +1,45 @@
 mod accounts;
 mod attach;
+mod autonomy;
+mod base_check;
+mod before;
+mod budget;
 mod choices;
 mod codex;
 mod criteria;
+mod drafts;
+mod followups;
 mod graph;
+mod guidance;
 mod handoff;
+mod inspection;
+mod intents;
 mod interview;
 mod kill;
 mod memory;
 mod mentions;
 mod models;
+mod performance;
 mod projects;
 mod providers;
 mod replan;
 mod repository;
 mod requests;
+mod results;
+mod review;
+mod revisions;
+mod runs;
+mod search;
 #[cfg(debug_assertions)]
 mod smoke_flow;
 mod sounds;
 mod status_icon;
 mod steer;
 mod tasks;
+mod team;
 mod timeline;
 mod updates;
+mod workflows;
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
     assets::IconName as Icon,
@@ -164,12 +181,19 @@ fn open(paths: Paths, smoke: bool) {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         sounds::watch(paths.clone(), smoke, cx);
+        #[cfg(target_os = "linux")]
+        {
+            cx.global_mut::<sounds::Ears>().menu = Some(tx.clone());
+        }
         let window = main_window(paths.clone(), !smoke, cx);
         let smoke_actions = tx.clone();
         cx.spawn(async move |cx| {
             let icon = match status_icon::install(tx).await {
                 Ok(icon) => {
-                    cx.update(|cx| cx.set_quit_mode(QuitMode::Explicit));
+                    cx.update(|cx| {
+                        cx.set_quit_mode(QuitMode::Explicit);
+                        status_icon::show_muted(cx.global::<sounds::Ears>().muted());
+                    });
                     icon
                 }
                 Err(error) => {
@@ -214,10 +238,17 @@ fn open(paths: Paths, smoke: bool) {
                             }
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    status_icon::Action::RefreshMute(muted) => {
+                        let _ = icon.update(|item| item.muted = muted).await;
+                    }
                     status_icon::Action::Mute => {
                         let before = cx.update(|cx| cx.global::<sounds::Ears>().muted());
                         match sounds::toggle_mute(paths.clone(), cx).await {
-                            Err(error) => eprintln!("Cannot change the sounds: {error:#}"),
+                            Err(error) => {
+                                status_icon::show_muted(before);
+                                eprintln!("Cannot change the sounds: {error:#}");
+                            }
                             Ok(()) if smoke => {
                                 let now = cx.update(|cx| cx.global::<sounds::Ears>().muted());
                                 assert!(now != before && status_icon::shows_muted() == now);
@@ -298,6 +329,12 @@ fn open(paths: Paths, smoke: bool) {
                     if entity.read_with(cx, |v, _| {
                         v.rendered && v.connected && v.updates.highlight()
                     }) {
+                        #[cfg(debug_assertions)]
+                        if std::env::var_os("MANDOOR_SMOKE_WORKFLOW").is_some() {
+                            smoke_flow::workflow(handle, &entity, cx).await;
+                            cx.update(|cx| cx.quit());
+                            return;
+                        }
                         #[cfg(debug_assertions)]
                         if std::env::var_os("MANDOOR_SMOKE_FLOW").is_some() {
                             smoke_flow::run(handle, &entity, cx).await;
@@ -460,7 +497,6 @@ fn open(paths: Paths, smoke: bool) {
                                 .expect("close UI");
                             drop(entity);
                             assert!(cx.update(|cx| cx.windows().is_empty()));
-                            #[cfg(target_os = "macos")]
                             smoke_actions.try_send(status_icon::Action::Mute).unwrap();
                             smoke_actions.try_send(status_icon::Action::Open).unwrap();
                             smoke_actions.try_send(status_icon::Action::Open).unwrap();
@@ -502,12 +538,15 @@ enum Page {
     Projects,
     Project(Id),
     Memory(Id),
+    FollowUps(Id),
     Sessions,
     Coordinator,
     Agents,
     Workers,
     Settings,
     Task(Id),
+    Compare(Id),
+    Performance,
 }
 const QUEUES: [Status; 5] = [
     Status::Running,
@@ -527,12 +566,15 @@ impl Page {
             Self::Project(0) => "Add Project",
             Self::Project(_) => "Project Settings",
             Self::Memory(_) => "Project Memory",
+            Self::FollowUps(_) => "Follow-ups",
             Self::Sessions => "Sessions",
             Self::Coordinator => "Coordinator",
             Self::Agents => "Agents",
             Self::Workers => "Workers",
             Self::Settings => "Settings",
             Self::Task(_) => "Task Details",
+            Self::Compare(_) => "Compare Runs",
+            Self::Performance => "Worker Performance",
         }
     }
 }
@@ -560,25 +602,44 @@ struct Ui {
     provider_checks: providers::Checks,
     account_status: HashMap<Option<String>, &'static str>,
     switching: Option<Id>,
+    following: Option<mandoor::continuation::Request>,
     preflight: codex::Preflight,
     command: Option<Cmd>,
     fields: HashMap<String, Field>,
     pickers: HashMap<choices::Field, choices::Picker>,
+    inspection: inspection::Inspection,
     edit: Project,
     role: Option<String>,
     role_draft: WorkerSettings,
+    /// The name of a restored version until the form takes it over.
+    role_name: Option<String>,
     remove_role: Option<String>,
     new_project: Id,
+    /// The task whose actions are explained.
+    intents: Option<Id>,
     run_mode: RunMode,
     release: bool,
     prompt_seed: String,
     mentions: mentions::Mentions,
     attachments: Vec<mandoor::attachments::Attachment>,
+    attachment_epoch: u64,
+    pending_attachments: usize,
     assignments_open: bool,
     work: Vec<Work>,
+    comparison: review::Comparison,
+    suspended: Option<review::Editor>,
+    editor_scroll: ScrollHandle,
+    focus_input: Option<String>,
+    versions: drafts::Versions,
+    workflows: workflows::Workflows,
     review: Option<(Id, Draft, Vec<Resolved>)>,
     checks: Vec<Check>,
     memory: memory::Notes,
+    follow_ups: followups::FollowUps,
+    revisions: revisions::Revisions,
+    runs: Option<mandoor::runs::Runs>,
+    events: Option<(Id, Vec<mandoor::timeline::Found>)>,
+    performance: performance::Performance,
     questions: Vec<mandoor::interview::Question>,
     suggestions: Vec<mandoor::suggest::Suggestion>,
     role_special: mandoor::config::Specialization,
@@ -602,6 +663,8 @@ struct Ui {
     discard: bool,
     timeline: timeline::View,
     task_scroll: ScrollHandle,
+    summary_open: bool,
+    diff: Option<results::Diff>,
     updates: updates::Updates,
 }
 type Ctx<'a> = gpui::Context<'a, Ui>;
@@ -808,10 +871,14 @@ impl Ui {
                                 if let Some(action) =
                                     requests::LostCommand::capture(&cmd, &mut v.command)
                                 {
-                                    lost = Some(action);
+                                    let source = if matches!(cmd, Cmd::LaunchReviewed(_)) {
+                                        v.review.as_ref().and_then(|(_,draft,_)|draft.saved_version)
+                                    } else {None};
+                                    lost = Some((action,source));
                                     if matches!(cmd, Cmd::LaunchReviewed(_)) {
                                         v.review = None;
                                         v.switching = None;
+                                        v.following = None;
                                     }
                                 }
                                 v.connected = false;
@@ -867,7 +934,7 @@ impl Ui {
                                     cx.notify();
                                 }
                                 if let Some(data) = res.timeline.take() {
-                                    v.timeline.receive(data);
+                                    v.timeline.receive(data, cx);
                                 }
                                 if let Some(view) = res.view.take() {
                                     if v.view.codex_cli != view.codex_cli
@@ -875,8 +942,13 @@ impl Ui {
                                     {
                                         v.account_status.clear();
                                     }
-                                    if let Some(action) = lost.take() {
-                                        v.error = Some(action.reconcile(&view.state));
+                                    if let Some((action,source)) = lost.take() {
+                                        if let Some(task)=source.and_then(|id|view.state.launched_draft(id)) {
+                                            v.go(Page::Task(task));
+                                            v.notice=Some("Recovered the saved draft's existing task after reconnecting.".into());
+                                        } else {
+                                            v.error = Some(action.reconcile(&view.state));
+                                        }
                                     }
                                     v.discard_closed_answers(&view.state);
                                     cx.global_mut::<sounds::Ears>().choose(view.sounds.clone());
@@ -887,15 +959,47 @@ impl Ui {
                                     }
                                     return;
                                 }
-                                // Polls also carry new snapshots. Only a review replaces its checks.
-                                if matches!(cmd, Cmd::ReviewAccount { .. })
-                                    || v.page == Page::New
-                                        && matches!(cmd, Cmd::Preview(_) | Cmd::ReadOnly(_))
+                                // A review can finish after an edit or project switch.
+                                // Discard its notes, questions and errors along with
+                                // the token. An already-created task still has a receipt.
+                                if let Cmd::Preview(draft) | Cmd::ReadOnly(draft) = &cmd
+                                    && res.saved.is_none()
+                                    && (v.page != Page::New || v.task_draft(cx).as_ref() != Some(draft))
                                 {
+                                    if let Some(id) = res.review_id {
+                                        v.send(Cmd::DiscardReview(id));
+                                    }
+                                    if v.page == Page::New && v.new_project == draft.project {
+                                        v.review = None;
+                                        v.notice = Some("The draft changed during review. Check the current inputs again.".into());
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                // Polls also carry new snapshots. Only a review replaces its checks.
+                                if matches!(
+                                    cmd,
+                                    Cmd::ReviewAccount { .. } | Cmd::ReviewContinuation(_)
+                                ) || v.page == Page::New
+                                    && matches!(cmd, Cmd::Preview(_) | Cmd::ReadOnly(_))
+                                {
+                                    v.comparison.blocked = match &cmd {
+                                        Cmd::Preview(d)|Cmd::ReadOnly(d) if res.error.is_some()=> Some(d.clone()),
+                                        _ => None,
+                                    };
                                     v.checks = res.checks;
-                                    v.questions = res.questions;
+                                    v.set_questions(res.questions);
                                     v.suggestions = res.suggestions;
                                 }
+                                v.receive_follow_ups(&cmd, res.follow_ups, res.error.is_some());
+                                v.receive_revisions(&cmd, res.revisions, res.error.is_some());
+                                v.receive_runs(res.runs);
+                                v.receive_performance(
+                                    &cmd,
+                                    res.performance,
+                                    res.error.is_some(),
+                                );
+                                v.receive_events(&cmd, res.found, res.error.is_some());
                                 v.receive_memory(
                                     &cmd,
                                     res.memory,
@@ -910,6 +1014,7 @@ impl Ui {
                                     if matches!(cmd, Cmd::LaunchReviewed(_)) {
                                         v.review = None;
                                         v.switching = None;
+                                        v.following = None;
                                         if let Some(task) = res.saved {
                                             v.go(Page::Task(task));
                                         }
@@ -931,6 +1036,12 @@ impl Ui {
                                         other => other,
                                     };
                                     match cmd {
+                                        Cmd::SaveDraft(ref draft) => {
+                                            if let Some(version)=res.saved {v.draft_saved(draft,version,cx);}
+                                        }
+                                        Cmd::OpenDraft{version,..}=>{
+                                            if let Some(opened)=res.opened.take(){v.draft_opened(version,opened,cx);}
+                                        }
                                         Cmd::HandOff(_) => v.handoff = Default::default(),
                                         Cmd::DiscardChanges(_) => {
                                             v.changes = None;
@@ -942,7 +1053,10 @@ impl Ui {
                                         }
                                         Cmd::SendUpdate(_) => v.close_steering(),
                                         Cmd::Replan(_) => v.close_replan(),
-                                        Cmd::Return(_) => {
+                                        Cmd::Return(review) => {
+                                            if review.revision.is_some() {
+                                                v.close_replan();
+                                            }
                                             v.returning = None;
                                             v.fields
                                                 .retain(|key, _| !key.starts_with("return-text"));
@@ -954,6 +1068,24 @@ impl Ui {
                                         Cmd::AddAccount(_) => {
                                             v.fields.remove("account-label");
                                             v.fields.remove("account-home");
+                                        }
+                                        Cmd::ReviewContinuation(request) => {
+                                            if v.follow_up_request(cx).as_ref() == Some(&request)
+                                                && let Ok(draft) =
+                                                    v.view.state.follow_up_draft(&request)
+                                                && v.page
+                                                    == Page::Task(
+                                                        v.view.state.workers[&request.worker].task,
+                                                    )
+                                                && let Some((id, configs)) =
+                                                    res.review_id.zip(res.preview)
+                                            {
+                                                v.following = Some(request);
+                                                v.review = Some((id, draft, configs));
+                                                v.verify_review(cx);
+                                            } else if let Some(id) = res.review_id {
+                                                v.send(Cmd::DiscardReview(id));
+                                            }
                                         }
                                         Cmd::ReviewAccount { worker, account } => {
                                             if let Page::Task(task) = v.page
@@ -990,15 +1122,10 @@ impl Ui {
                                                 v.go(Page::Task(id))
                                             }
                                         }
-                                        Cmd::Preview(d)
-                                            if v.page != Page::New
-                                                || v.task_draft(cx).as_ref() != Some(&d) =>
-                                        {
-                                            if let Some(id) = res.review_id {
-                                                v.send(Cmd::DiscardReview(id));
-                                            }
-                                        }
                                         Cmd::Preview(d) => {
+                                            if let Some(resolved)=&res.preview {
+                                                v.comparison.observe(&d,resolved,&v.checks);
+                                            }
                                             v.review = res
                                                 .review_id
                                                 .or_else(|| {
@@ -1014,7 +1141,17 @@ impl Ui {
                                                 );
                                             }
                                         }
-                                        Cmd::Save(_) | Cmd::Remove(_) => v.go(Page::Projects),
+                                        Cmd::DraftFollowUp(project, _) => {
+                                            if let Some(version) = res.saved
+                                                && v.page == Page::FollowUps(project)
+                                            {
+                                                v.follow_up_drafted(project, version, cx);
+                                            }
+                                        }
+                                        Cmd::Save(_) | Cmd::Remove(_) => {
+                                            v.revisions = Default::default();
+                                            v.go(Page::Projects)
+                                        }
                                         Cmd::Select(_) | Cmd::SelectGit { .. } => {
                                             v.go(Page::Coordinator)
                                         }
@@ -1057,21 +1194,33 @@ impl Ui {
             provider_checks: Default::default(),
             account_status: HashMap::new(),
             switching: None,
+            following: None,
             preflight: Default::default(),
             fields: HashMap::new(),
             pickers: HashMap::new(),
+            inspection: Default::default(),
             edit: Project::default(),
             role: None,
             role_draft: WorkerSettings::default(),
+            role_name: None,
             remove_role: None,
             new_project: 0,
+            intents: None,
             run_mode: RunMode::Task,
             release: false,
             prompt_seed: String::new(),
             mentions: Default::default(),
             attachments: vec![],
+            attachment_epoch: 0,
+            pending_attachments: 0,
             assignments_open: false,
             work: vec![],
+            comparison: Default::default(),
+            suspended: None,
+            editor_scroll: ScrollHandle::new(),
+            focus_input: None,
+            versions: Default::default(),
+            workflows: Default::default(),
             review: None,
             checks: vec![],
             graph: Default::default(),
@@ -1085,6 +1234,11 @@ impl Ui {
             changes: None,
             discard: false,
             memory: Default::default(),
+            follow_ups: Default::default(),
+            revisions: Default::default(),
+            runs: None,
+            events: None,
+            performance: Default::default(),
             questions: vec![],
             suggestions: vec![],
             role_special: Default::default(),
@@ -1095,6 +1249,8 @@ impl Ui {
             required: vec![],
             timeline: Default::default(),
             task_scroll: ScrollHandle::new(),
+            summary_open: false,
+            diff: None,
             updates: Default::default(),
         };
         if check_updates {
@@ -1109,10 +1265,19 @@ impl Ui {
         self.selected_worker = Some(worker);
     }
     fn go(&mut self, page: Page) {
+        self.focus_input = None;
+        self.inspection.close();
+        if self.resume_editor(page) {
+            return;
+        }
+        self.editor_scroll = ScrollHandle::new();
+        self.workflows.close();
         self.provider_checks.clear();
         if matches!(self.page, Page::Task(_)) {
             self.timeline = Default::default();
             self.task_scroll = ScrollHandle::new();
+            self.summary_open = false;
+            self.diff = None;
         }
         self.selected_worker = None;
         self.handoff = Default::default();
@@ -1124,6 +1289,7 @@ impl Ui {
         self.changes = None;
         self.discard = false;
         self.remove_role = None;
+        self.comparison = Default::default();
         self.page = page;
         self.notice = None;
         self.error = None;
@@ -1132,6 +1298,7 @@ impl Ui {
             .retain(|field, _| matches!(field, choices::Field::Answer(_)));
         self.review = None;
         self.switching = None;
+        self.following = None;
         self.checks.clear();
         self.role = None;
         if let Page::Project(id) = page {
@@ -1141,13 +1308,17 @@ impl Ui {
                 .projects
                 .get(&id)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| Project {
+                    selected: Some(Default::default()),
+                    ..Default::default()
+                });
+            if let Some(c) = &self.view.coordinator {
+                self.edit.pin_roles(c);
+            }
         }
         if page == Page::New {
             self.run_mode = RunMode::Task;
             self.prompt_seed.clear();
-            self.mentions = Default::default();
-            self.attachments.clear();
             self.assignments_open = false;
             self.pick_project(
                 self.view
@@ -1211,8 +1382,21 @@ impl Ui {
             .flex_1()
             .min_w_0()
             .child(hint(label.to_owned(), cx));
+        let line = if self.focus_input.as_deref() == Some(key) {
+            self.focus_input = None;
+            let focus = match field {
+                Field::Line(input) => input.read(cx).focus_handle(cx),
+                Field::Multi(input) => input.read(cx).focus_handle(cx),
+                Field::Model(_) => unreachable!(),
+            };
+            // After this draw. A covered window gets no next frame.
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+            review::reveal(line, self.page == Page::New, &self.editor_scroll)
+        } else {
+            line
+        };
         match field {
-            Field::Multi(e) if key == "description" => {
+            Field::Multi(e) if matches!(key, "description" | "steer-text") => {
                 let ui = cx.weak_entity();
                 let input = Textarea::new(e).on_paste(move |item, _, cx| {
                     ui.update(cx, |ui, cx| ui.paste(item, cx)).unwrap_or(false)
@@ -1305,8 +1489,11 @@ impl Ui {
         let active = page == self.page
             || matches!(
                 (page, self.page),
-                (Page::Projects, Page::Project(_) | Page::Memory(_))
-                    | (Page::Tasks(None), Page::Task(_))
+                (
+                    Page::Projects,
+                    Page::Project(_) | Page::Memory(_) | Page::FollowUps(_)
+                ) | (Page::Tasks(None), Page::Task(_) | Page::Compare(_))
+                    | (Page::Workers, Page::Performance)
             );
         let hover = t.sidebar_accent;
         let label = match page {
@@ -1400,6 +1587,9 @@ impl Ui {
             .child(self.link(Page::Settings, Icon::Settings, cx))
     }
     fn settings(&mut self, window: &mut Window, cx: &mut Ctx) -> Div {
+        if let Some(card) = self.setup_for_draft(window, cx) {
+            return card;
+        }
         let path = self
             .view
             .selection
@@ -1520,6 +1710,13 @@ impl Ui {
                 }
             }
             Page::Workers => {
+                body = body.child(row().child(button(
+                    "open-performance",
+                    "Show performance",
+                    false,
+                    cx,
+                    |ui, _| ui.open_performance(None),
+                )));
                 for (id, role) in &c.roles {
                     body = body.child(
                         panel(cx)
@@ -1583,6 +1780,21 @@ impl Ui {
         )
     }
 }
+fn storage_notice(why: &str, cx: &App) -> impl IntoElement {
+    let message = "Mandoor cannot save. Running agents continue. New work, replies and cancellations are blocked. Keep Mandoor open to retain unsaved results. Free disk space or check access to the data folder.";
+    col()
+        .id("storage-notice")
+        .role(gpui::Role::Alert)
+        .aria_label(message)
+        .aria_description(why.to_owned())
+        .flex_shrink_0()
+        .w_full()
+        .gap_1()
+        .text_color(cx.theme().danger)
+        .child(div().whitespace_normal().child(message))
+        .child(hint(why.to_owned(), cx).truncate())
+}
+
 impl Render for Ui {
     fn render(&mut self, window: &mut Window, cx: &mut Ctx) -> impl IntoElement {
         self.rendered = true;
@@ -1591,7 +1803,11 @@ impl Render for Ui {
             Page::Projects => self.projects(cx),
             Page::Project(_) => self.project_form(window, cx),
             Page::Memory(id) => self.memory_page(id, window, cx),
+            Page::FollowUps(id) => self.follow_ups_page(id, window, cx),
+            Page::Compare(id) => self.compare_page(id, cx),
+            Page::Performance => self.performance_page(cx),
             Page::New => self.task_form(window, cx),
+            Page::Tasks(None) => self.all_tasks(window, cx),
             Page::Tasks(status) => self.tasks(status, cx),
             Page::Task(id) => self.detail(id, window, cx),
             Page::Sessions => self.sessions(cx),
@@ -1626,13 +1842,12 @@ impl Render for Ui {
                     cx,
                 )),
         );
+        body = body.children(self.review_summary(cx));
         for error in [&self.view.warning, &self.error].into_iter().flatten() {
             body = body.child(div().text_color(t.danger).child(error.clone()));
         }
         if let Some(why) = &self.storage {
-            body = body.child(div().text_color(t.danger).child(format!(
-                "Mandoor cannot save its work. Free some disk space or check access to its data folder. Running agents continue and their results are kept, but nothing new starts. {why}"
-            )));
+            body = body.child(storage_notice(why, cx));
         }
         body = body.when_some(repair, |body, link| body.child(row().child(link)));
         let quiet = self.health.values().filter(|v| v.warning).count();
@@ -1647,14 +1862,34 @@ impl Render for Ui {
                     .child(goto("Check sessions", Page::Sessions, cx)),
             );
         }
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        let content = if cx.has_global::<smoke_flow::PreviewNotices>() {
+            body = body.child(storage_notice("No space left on device (os error 28)", cx));
+            panel(cx)
+                .child(heading("Developer #317"))
+                .child(tasks::missed_updates(156, 317, cx))
+        } else {
+            content
+        };
         let area = div()
             .id(format!("view-{:?}", self.page))
             .flex_1()
             .min_h_0()
             .min_w_0();
-        let body = if matches!(self.page, Page::Task(_))
+        let body = if self.page == Page::New {
+            body.child(
+                area.relative()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.editor_scroll)
+                    .child(content.w_full().flex_shrink_0())
+                    .vertical_scrollbar(&self.editor_scroll),
+            )
+        } else if matches!(self.page, Page::Task(_))
             && !self.timeline.inspecting()
             && self.switching.is_none()
+            && self.following.is_none()
         {
             // Retain the outer position when visiting an event in a long task.
             body.child(

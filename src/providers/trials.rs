@@ -1,6 +1,8 @@
 //! Reviewed runs of both providers against CLI fixtures, in a real runtime
 //! process. That runtime is this test binary, the only build that can send
 //! them a prompt. Killing it exercises the same recovery as a crash.
+#[path = "../../tests/common/cli_fixture.rs"]
+mod cli_fixture;
 use super::*;
 use crate::{
     config::{Assignment, MOCK, Project},
@@ -56,14 +58,7 @@ impl Lab {
         let binary = dir
             .path()
             .join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
-        assert!(
-            Command::new("rustc")
-                .args(["--edition=2024", "tests/fixtures/providers.rs", "-o"])
-                .arg(&binary)
-                .status()
-                .unwrap()
-                .success()
-        );
+        cli_fixture::install("providers", &binary);
         let root = dir.path().join("Example Project");
         fs::create_dir_all(root.join("workers")).unwrap();
         for (name, text) in [
@@ -329,12 +324,18 @@ fn a_rejected_stream_fails_claude_and_leaves_hermes_unconfirmed() {
     let ids = lab.launch(lab.draft(RunMode::Ask, &work));
     let (claude, hermes) = ids.split_at(bad.len());
     for id in claude {
-        lab.until(*id, Status::Failed);
+        let w = lab.until(*id, Status::Failed);
+        if Some(id) == claude.last() {
+            assert!(w.progress.message.contains("reported tool use"));
+        }
     }
     // The client has gone, but its gateway accepted the prompt.
     for id in hermes {
         let w = lab.until(*id, Status::Interrupted);
         assert!(w.progress.message.contains("gateway can still be working"));
+        if Some(id) == hermes.last() {
+            assert!(w.progress.message.contains("reported tool use"));
+        }
     }
     assert_eq!(lab.state().usage(lab.project), (bad.len(), 0));
     for id in hermes {
@@ -513,4 +514,88 @@ fn a_kill_ends_claude_with_its_children_and_never_claims_to_stop_hermes() {
     label(&lab, id, "Killed");
     assert!(!lab.running(Claude, "held"));
     assert_eq!(lab.sent().len(), 4);
+}
+
+#[test]
+fn claude_rejects_hooks_and_files_left_after_an_otherwise_successful_result() {
+    let lab = Lab::new();
+    lab.limit(5);
+    fs::write(lab.root.join("CLAUDE.md"), "PRIVATE-DISCOVERY").unwrap();
+    let work = [
+        (Claude, "hook"),
+        (Claude, "workspace-write"),
+        (Claude, "home-write"),
+        (Claude, "session-write"),
+        (Claude, "answer"),
+    ];
+    let ids = lab.launch(lab.draft(RunMode::Ask, &work));
+    for (id, reason) in ids
+        .iter()
+        .zip(["hooks", "workspace", "home", "session storage"])
+    {
+        let worker = lab.until(*id, Status::Failed);
+        assert!(
+            worker.progress.message.contains(reason),
+            "{:?}",
+            worker.progress
+        );
+        assert!(!worker.progress.message.contains("Answer from"));
+    }
+    let ok = lab.until(ids[4], Status::Completed);
+    assert_eq!(ok.progress.message, "Answer from claude");
+    assert_eq!(lab.state().usage(lab.project), (0, 0));
+    assert_eq!(lab.sent().len(), work.len());
+    assert!(
+        !fs::read_to_string(lab.paths.state())
+            .unwrap()
+            .contains("PRIVATE")
+    );
+}
+
+#[test]
+fn claude_rechecks_the_private_login_before_sending_and_refuses_drift() {
+    let lab = Lab::new();
+    for (mode, reason) in [
+        ("plugin", "enabled plugins"),
+        ("missing-plugin-status", "plugin discovery"),
+        ("plugin-error", "CLI exited unsuccessfully"),
+        ("managed-hook", "settings or hooks"),
+        ("pending-settings", "managed settings"),
+        ("background-work", "existing work"),
+        ("builtin-agent", "reported agents"),
+        ("no-control-reply", "Incomplete Claude"),
+        ("isolated-off", "isolated profile"),
+        ("auth-write", "session storage"),
+    ] {
+        lab.mode(mode);
+        let id = lab.launch(lab.draft(RunMode::Ask, &[(Claude, "answer")]))[0];
+        let failed = lab.until(id, Status::Failed);
+        assert!(
+            failed.progress.message.contains(reason),
+            "{:?}",
+            failed.progress
+        );
+        assert!(failed.backend_pid.is_none());
+        assert!(lab.sent().is_empty());
+    }
+    lab.mode("");
+    for (mode, reason) in [
+        ("wrong-work", "workspace"),
+        ("wrong-permission", "permission mode"),
+    ] {
+        let id = lab.launch(lab.draft(RunMode::Plan, &[(Claude, mode)]))[0];
+        let failed = lab.until(id, Status::Failed);
+        assert!(
+            failed.progress.message.contains(reason),
+            "{:?}",
+            failed.progress
+        );
+        assert!(failed.backend_session.is_none());
+    }
+    assert_eq!(lab.sent(), ["claude wrong-permission", "claude wrong-work"]);
+    assert!(
+        !fs::read_to_string(lab.paths.state())
+            .unwrap()
+            .contains("PRIVATE")
+    );
 }

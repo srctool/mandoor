@@ -49,8 +49,19 @@ pub(super) struct View {
     /// Matching entries already visible when the reader left the bottom.
     frozen: Option<usize>,
     away_from_top: bool,
+    /// The event to open once its timeline is loaded.
+    target: Option<Id>,
+    /// It was just opened, so the page scrolls to it once.
+    arrived: bool,
 }
 impl View {
+    pub(super) fn decisions(&self, task: Id, revision: Id) -> Option<Vec<(Id, timeline::Receipt)>> {
+        mandoor::results::recent_decisions(task, revision, self.data.as_ref()?)
+    }
+    /// Missing while the timeline of this task still loads.
+    pub(super) fn approved(&self, task: Id) -> Option<Vec<(Id, &str)>> {
+        Some(self.data.as_ref().filter(|t| t.task == task)?.approved())
+    }
     fn copy_text(&mut self, text: String, cx: &mut Ctx) {
         let item = ClipboardItem::new_string(text);
         #[cfg(debug_assertions)]
@@ -76,11 +87,12 @@ impl View {
             .is_none_or(|t| t.task != *task || t.revision != revision)
             .then_some(*task)
     }
-    pub fn receive(&mut self, data: Timeline) {
+    pub fn receive(&mut self, data: Timeline, cx: &App) {
         let reset = self.data.as_ref().is_none_or(|t| t.task != data.task);
         if reset {
             *self = Self {
                 shown: PAGE,
+                target: self.target,
                 ..Self::default()
             };
         }
@@ -96,6 +108,57 @@ impl View {
                 self.frozen.get_or_insert(prior);
             }
         }
+        if let Some(event) = self.target.take() {
+            self.open_event(event, cx);
+        }
+    }
+    /// Expands the row of one event among all entries.
+    fn open_event(&mut self, event: Id, cx: &App) {
+        (self.filter, self.worker, self.frozen) = (Filter::All, None, None);
+        let entries = self.visible();
+        let Some(position) = entries.iter().position(|(_, e)| e.event == event) else {
+            return;
+        };
+        let count = entries.len();
+        let shown = self.shown.max(count - position).min(count);
+        let found = groups(&entries[count - shown..])
+            .map(|batch| (batch[0].0, batch.last().unwrap().0))
+            .enumerate()
+            .find(|(_, (_, last))| *last >= position);
+        if let Some((row, (first, _))) = found {
+            self.shown = shown;
+            self.frozen = Some(count);
+            self.away_from_top = false;
+            self.open.insert(first, cx.focus_handle());
+            self.scroll.scroll_to_top_of_item(row);
+            self.arrived = true;
+        }
+    }
+    /// Once after the event was opened, with the focus of its link.
+    pub(super) fn arrived(&mut self) -> Option<FocusHandle> {
+        if !std::mem::take(&mut self.arrived) {
+            return None;
+        }
+        self.open.values().next().cloned()
+    }
+    pub(super) fn look_for(&mut self, event: Id) {
+        *self = Self {
+            target: Some(event),
+            ..Self::default()
+        };
+    }
+    #[cfg(debug_assertions)]
+    pub(super) fn first(&self, task: Id) -> Option<Id> {
+        let data = self.data.as_ref().filter(|t| t.task == task)?;
+        data.entries.first().map(|e| e.event)
+    }
+    #[cfg(debug_assertions)]
+    pub(super) fn opened(&self, index: usize) -> bool {
+        self.open.contains_key(&index)
+    }
+    #[cfg(debug_assertions)]
+    pub(super) fn focused(&self, index: usize, window: &Window) -> bool {
+        self.open.get(&index).is_some_and(|f| f.is_focused(window))
     }
     fn at_end(&self) -> bool {
         self.scroll.max_offset().y + self.scroll.offset().y <= px(2.)
@@ -205,6 +268,10 @@ fn clock(at: u64) -> String {
 }
 fn day(at: u64) -> String {
     local(at).strftime("%A, %-d %B %Y").to_string()
+}
+/// Date and time of something outside a timeline.
+pub(super) fn moment(at: u64) -> String {
+    format!("{}, {}", day(at), clock(at))
 }
 /// Only decisions by Mandoor or the user can lack a reason worth mentioning.
 fn reason(entry: &Entry) -> Option<String> {

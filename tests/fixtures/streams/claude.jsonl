@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"demo","model":"fixture","tools":[],"mcp_servers":[]}
+{"type":"assistant","session_id":"demo","message":{"role":"assistant","content":[{"type":"text","text":"interim"}]}}
+{"type":"result","session_id":"demo","subtype":"success","is_error":false,"result":"answer","permission_denials":[],"usage":{"input_tokens":4,"output_tokens":1}}
+{"type":"assistant","session_id":"demo","message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","input":"PRIVATE"}]}}
+{"type":"control_request","request_id":"PRIVATE","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"PRIVATE"}}}
+{"type":"assistant","session_id":"demo","message":{"role":"assistant","content":[{"type":"text","text":"OK"},{"type":"tool_use","name":"Write","input":"PRIVATE"}]}}
+{"type":"file_change","path":"PRIVATE"}

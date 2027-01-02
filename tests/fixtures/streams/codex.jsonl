@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"demo"}
+{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}
+{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":1}}
+{"type":"item.started","item":{"type":"request_user_input","questions":["PRIVATE"]}}
+{"type":"approval_request","request_id":"PRIVATE"}
+{"type":"item.started","item":{"type":"command_execution","command":"PRIVATE"}}
+{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"PRIVATE","kind":"add"}]}}

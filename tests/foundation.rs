@@ -720,6 +720,7 @@ fn stale_invalid_and_unknown_requests_are_blocked() {
         options: vec!["a".into(), "b".into()],
         created: 1,
         expires: Some(7),
+        effects: None,
     };
     let both = Answer::Choice(question.options.clone());
     assert!(question.validate(&both, 6).is_ok());
@@ -1932,7 +1933,7 @@ fn proposed_work_items_are_checked_before_they_reach_the_form() {
     let text = r#"Plan first.
 ```mandoor-work
 [{"role": "developer", "instructions": "Change ```x```", "scope": ["src/api/"]},
- {"role": "tester", "instructions": "Test it", "after": [1]}]
+ {"role": "tester", "instructions": "Test it", "after": [1], "planned": ["src/api/new.rs"]}]
 ```
 Risk last."#;
     let (prose, items) = split(text);
@@ -1941,6 +1942,7 @@ Risk last."#;
     assert_eq!(work[0].scope, ["src/api"]);
     assert_eq!(work[0].assignment.instructions, "Change ```x```");
     assert_eq!(work[1].after, [0]);
+    assert_eq!(work[1].assignment.planned, ["src/api/new.rs"]);
     // An unfinished block stays visible as text.
     assert!(split("Plan ```mandoor-work\n[").1.is_none());
     for (items, reason) in [
@@ -1965,6 +1967,14 @@ Risk last."#;
         (
             r#"[{"role": "tester", "instructions": "x", "scope": ["a,b"]}]"#,
             "comma",
+        ),
+        (
+            r#"[{"role": "tester", "instructions": "x", "planned": ["a"]}]"#,
+            "waits for no item",
+        ),
+        (
+            r#"[{"role": "tester", "instructions": "x", "planned": ["../a"]}]"#,
+            "Planned inputs",
         ),
         (
             r#"[{"role": "tester", "instructions": "x", "after": [0]}]"#,
@@ -2202,4 +2212,973 @@ fn sounds_follow_the_task_and_play_once() {
     }
     // Credit sounds like input. All others differ.
     assert_eq!(files.len(), 6);
+}
+
+#[test]
+fn an_approval_names_what_the_agent_did_not_say() {
+    let mut f = setup();
+    let mut job = draft(f.web, &[Scenario::Approval, Scenario::Complete]);
+    job.work[1].after = vec![0];
+    let e = &mut f.engine;
+    let task = e.submit(&f.coord, job, 0).unwrap();
+    e.tick(1).unwrap();
+    e.tick(6000).unwrap();
+    let w = e.state.workers[&(task * 100)].clone();
+    let mut request = w.progress.request.clone().unwrap();
+    let line = |e: &Engine, request: &Request, label: &str| {
+        let lines = e.state.disclosure(&w, request);
+        lines.into_iter().find(|l| l.label == label).unwrap()
+    };
+    assert!(!line(e, &request, "Deletes something").notice);
+    let open = line(e, &request, "Uses the network");
+    assert!(open.notice && open.text.starts_with("Not stated"));
+    let declined = line(e, &request, "If you reject").text;
+    assert!(declined.contains("is cancelled and") && declined.contains("cannot start"));
+
+    // A journal or an agent without statements never looks harmless.
+    request.effects = None;
+    let lines = e.state.disclosure(&w, &request);
+    assert_eq!(lines.iter().filter(|l| l.notice).count(), 7);
+    request.effects = Some(mandoor::disclosure::Effects {
+        target: Some("x".repeat(2000)),
+        deletes: Some(true),
+        ..Default::default()
+    });
+    assert!(line(e, &request, "Target").text.len() < 600);
+    assert!(line(e, &request, "Deletes something").notice);
+    request.kind = Kind::Text;
+    assert!(e.state.disclosure(&w, &request).is_empty());
+}
+
+#[test]
+fn actions_are_grouped_by_what_the_user_wants() {
+    use mandoor::intents::{Intent, cause};
+    let mut f = setup();
+    let mut job = draft(
+        f.web,
+        &[Scenario::Pause, Scenario::Fail, Scenario::Complete],
+    );
+    job.work[2].after = vec![1];
+    let e = &mut f.engine;
+    let task = e.submit(&f.coord, job, 0).unwrap();
+    let id = |n: Id| task * 100 + n;
+    let found = |e: &Engine| {
+        let list = e.state.choices(&e.state.tasks[&task]);
+        let reach = |r: Option<(&str, Vec<Id>)>| r.map(|(_, others)| others);
+        list.into_iter()
+            .map(|c| (c.intent, c.action, c.workers, reach(c.reaches)))
+            .collect::<Vec<_>>()
+    };
+    // Nothing failed yet, and stopping item 2 also holds item 3.
+    let first = found(e);
+    assert!(first.iter().all(|c| c.0 != Intent::Fix));
+    let all = vec![id(0), id(1), id(2)];
+    assert!(first.contains(&(Intent::Stop, "Kill", all, None)));
+    assert!(first.contains(&(Intent::Redirect, "Replan", vec![id(2)], None)));
+    e.tick(1).unwrap();
+    e.tick(6000).unwrap();
+    assert_eq!(e.state.workers[&id(1)].status(), Status::Failed);
+    let retry = (Intent::Fix, "Retry", vec![id(1)], Some(vec![id(2)]));
+    assert!(found(e).contains(&retry));
+    assert!(!cause(&e.state.workers[&id(1)]).is_empty());
+    e.cancel(task, 7000).unwrap();
+    let last = found(e);
+    assert!(last.iter().all(|c| c.0 == Intent::Fix), "{last:?}");
+}
+
+#[test]
+fn a_timeline_names_only_the_actions_that_the_user_approved() {
+    let mut f = setup();
+    let job = draft(f.web, &[Scenario::Approval, Scenario::Approval]);
+    let e = &mut f.engine;
+    let task = e.submit(&f.coord, job, 0).unwrap();
+    e.tick(1).unwrap();
+    e.tick(1500).unwrap();
+    for (n, answer) in [true, false].into_iter().enumerate() {
+        let w = &e.state.workers[&(task * 100 + n as Id)];
+        let request = w.progress.request.as_ref().unwrap();
+        let reply = Reply {
+            worker: w.id,
+            session: w.session,
+            request: request.id,
+            answer: Answer::Decision(answer),
+        };
+        e.reply(&f.paths, reply, 2000).unwrap();
+    }
+    let t = timeline::build(&e.journal.events, task);
+    let approved = t.approved();
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].0, task * 100);
+    assert!(!approved[0].1.is_empty());
+}
+
+#[test]
+fn an_assisted_task_asks_before_every_start() {
+    use mandoor::autonomy::Level;
+    let mut f = setup();
+    let mut job = draft(
+        f.web,
+        &[Scenario::Fail, Scenario::Complete, Scenario::Complete],
+    );
+    job.work[2].after = vec![1];
+    let limit = |f: &mut Fixture, level| {
+        let mut project = f.engine.state.projects[&f.web].clone();
+        project.autonomy = level;
+        f.engine
+            .commit(&f.paths, |e| e.save_project(project, 0))
+            .unwrap();
+    };
+    // A project limit refuses a mode and a higher choice.
+    limit(&mut f, Some(Level::Propose));
+    assert!(f.engine.submit(&f.coord, job.clone(), 0).is_err());
+    limit(&mut f, Some(Level::Assisted));
+    job.autonomy = Some(Level::Supervised);
+    let error = f.engine.submit(&f.coord, job.clone(), 0).unwrap_err();
+    assert!(error.to_string().contains("autonomy up to 2"), "{error}");
+    job.autonomy = None;
+    let task = f
+        .engine
+        .commit(&f.paths, |e| e.submit(&f.coord, job, 0))
+        .unwrap();
+    // A later setting does not change a task that already started.
+    limit(&mut f, None);
+
+    let id = |n: Id| task * 100 + n;
+    let mut e = Engine::load(&f.paths).unwrap();
+    let asks = |e: &Engine| {
+        let waiting = e.state.waiting_starts(&e.state.tasks[&task]);
+        waiting.map(|w| w.id).collect::<Vec<_>>()
+    };
+    assert_eq!(asks(&e), [id(0), id(1)]);
+    assert_eq!(e.state.tasks[&task].attempts, 0);
+    assert!(
+        e.state
+            .matches(&e.state.tasks[&task], Status::WaitingApproval)
+    );
+    let skipped = e.transition(id(0), 1, Status::Starting, "Skip approval", None);
+    assert!(skipped.is_err());
+    let approve = |e: &mut Engine, n: Id, now| {
+        e.commit(&f.paths, |e| {
+            e.record(now, Change::StartApproved(id(n)))?;
+            e.schedule(now)
+        })
+    };
+    // The dependent item has nothing to approve yet.
+    assert!(approve(&mut e, 2, 2).is_err());
+    approve(&mut e, 1, 2).unwrap();
+    assert!(approve(&mut e, 1, 3).is_err());
+    assert_eq!(asks(&e), [id(0)]);
+    e.commit(&f.paths, |e| {
+        e.tick(3)?;
+        e.tick(6000)
+    })
+    .unwrap();
+    let mut e = Engine::load(&f.paths).unwrap();
+    assert_eq!(e.state.workers[&id(1)].status(), Status::Completed);
+    assert_eq!(asks(&e), [id(0), id(2)]);
+
+    // The user's own retry is the approval of the next attempt.
+    approve(&mut e, 0, 7000).unwrap();
+    e.commit(&f.paths, |e| {
+        e.tick(7001)?;
+        e.tick(13_000)?;
+        assert_eq!(e.state.workers[&id(0)].status(), Status::Failed);
+        e.retry(id(0), 14_000)
+    })
+    .unwrap();
+    assert_eq!(e.state.workers[&id(3)].status(), Status::Starting);
+    assert_eq!(asks(&e), [id(2)]);
+}
+
+#[test]
+fn one_remaining_attempt_survives_retry_and_restart_without_skipping_a_check() {
+    use mandoor::criteria::{Criterion, Progress};
+    let mut f = setup();
+    let mut job = draft(
+        f.web,
+        &[Scenario::Fail, Scenario::Complete, Scenario::Complete],
+    );
+    job.work[2].after = vec![0];
+    job.criteria.push(Criterion {
+        owner: Some(0),
+        verifier: Some(2),
+        text: "Export".into(),
+        check: "Verify all rows".into(),
+        output: None,
+    });
+    for limit in [0, 101] {
+        job.attempt_limit = Some(limit);
+        assert!(f.engine.submit(&f.coord, job.clone(), 0).is_err());
+    }
+    job.attempt_limit = Some(1);
+    let task = f
+        .engine
+        .commit(&f.paths, |e| {
+            let task = e.submit(&f.coord, job, 0)?;
+            assert_eq!(e.state.usage(f.web), (1, 2));
+            assert_eq!(e.state.tasks[&task].attempts, 1);
+            assert!(
+                e.state
+                    .matches(&e.state.tasks[&task], Status::WaitingApproval)
+            );
+            // The reviewer waits, so the owner is what moves the result.
+            let now = e.state.now_for(&e.state.tasks[&task], 0).unwrap();
+            assert_eq!((now.worker, now.decide), (task * 100, false));
+            run(e);
+            assert_eq!(e.state.workers[&(task * 100)].status(), Status::Failed);
+            Ok(task)
+        })
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    let (mut e, _) = Engine::recover(&f.paths, 2000).unwrap();
+    let blocked = e.state.session_summary(&e.state.tasks[&task]);
+    assert_eq!(
+        (
+            blocked.complete,
+            blocked.total,
+            blocked.passed,
+            blocked.required
+        ),
+        (0, 3, 0, 1)
+    );
+    assert_eq!(blocked.results, [(0, Progress::Stopped)]);
+    let now = |e: &Engine| e.state.now_for(&e.state.tasks[&task], 0);
+    let failed = now(&e).unwrap();
+    assert_eq!(
+        (failed.worker, failed.status, failed.decide),
+        (id(0), Status::Failed, true)
+    );
+    assert_eq!(
+        blocked
+            .remaining
+            .iter()
+            .find(|w| w.worker == id(2))
+            .unwrap()
+            .blocked_by,
+        Some(id(0))
+    );
+    e.commit(&f.paths, |e| e.retry(id(0), 2100)).unwrap();
+    let mut e = Engine::load(&f.paths).unwrap();
+    assert_eq!(e.state.tasks[&task].attempts, 1);
+    assert!(e.state.needs_attempt(&e.state.workers[&id(3)]));
+    assert!(!e.state.needs_attempt(&e.state.workers[&id(2)]));
+    let waiting = now(&e).unwrap();
+    assert!(waiting.worker == id(3) && waiting.decide && waiting.reason.is_some());
+    assert!(
+        e.transition(id(3), 2200, Status::Starting, "Skip approval", None)
+            .is_err()
+    );
+    for (limit, worker) in [(1, 1), (2, 3), (3, 2)] {
+        let now = 10000 * u64::from(limit);
+        e.commit(&f.paths, |e| {
+            e.record(now, Change::AttemptApproved(task, limit))?;
+            e.schedule(now)?;
+            assert_eq!(e.state.workers[&id(worker)].status(), Status::Starting);
+            assert_eq!(e.state.tasks[&task].attempts, limit + 1);
+            assert!(!e.state.unverified_results(&e.state.tasks[&task]).is_empty());
+            e.tick(now + 1)?;
+            e.tick(now + 6000)
+        })
+        .unwrap();
+        e = Engine::load(&f.paths).unwrap();
+        assert!(
+            e.commit(&f.paths, |e| e
+                .record(now + 6001, Change::AttemptApproved(task, limit)))
+                .is_err()
+        );
+    }
+    let result = &e.state.tasks[&task];
+    let summary = e.state.session_summary(result);
+    assert_eq!(
+        (
+            summary.complete,
+            summary.total,
+            summary.passed,
+            summary.required
+        ),
+        (3, 3, 1, 1)
+    );
+    assert!(summary.remaining.is_empty());
+    assert_eq!(now(&e), None);
+    assert_eq!(result.attempt_limit, Some(4));
+    assert_eq!(e.state.progress(result, 0), Progress::Passed);
+    assert!(!e.state.awaiting_attempt(result));
+    assert!(e.state.matches(result, Status::Completed));
+}
+
+#[test]
+fn a_completed_check_without_a_finding_cannot_dispatch_a_contract_consumer() {
+    use mandoor::criteria::{Criterion, Input, Output};
+    let mut f = setup();
+    let mut job = draft(f.web, &[Scenario::Complete; 4]);
+    job.work[1].after = vec![0];
+    job.work[2].after = vec![1];
+    job.work[3].after = vec![1];
+    job.criteria.push(Criterion {
+        text: "Pagination".into(),
+        check: "Two pages in cursor order".into(),
+        owner: Some(0),
+        verifier: Some(1),
+        output: Some(Output {
+            id: "pagination".into(),
+            consumers: vec![2],
+        }),
+    });
+    let task = f
+        .engine
+        .commit(&f.paths, |e| {
+            let task = e.submit(&f.coord, job, 0)?;
+            let first = task * 100;
+            // Place the replay boundary after the final status but before
+            // the checker's finding. A text message is not an accepted result.
+            for id in [first, first + 1] {
+                e.transition(id, 1, Status::Running, "Checking", None)?;
+                e.transition(id, 2, Status::Completed, "CONTRACT pagination passed", None)?;
+                e.schedule(3)?;
+            }
+            assert_eq!(e.state.workers[&(first + 2)].status(), Status::Queued);
+            assert_eq!(e.state.workers[&(first + 3)].status(), Status::Starting);
+            assert!(e.state.handoffs(&e.state.workers[&(first + 3)]).is_empty());
+            Ok(task)
+        })
+        .unwrap();
+    let mut e = Engine::load(&f.paths).unwrap();
+    let consumer = task * 100 + 2;
+    assert!(
+        e.transition(consumer, 4, Status::Starting, "Skip the finding", None)
+            .is_err()
+    );
+    assert_eq!(e.state.tasks[&task].attempts, 3);
+    e.commit(&f.paths, |e| e.tick(5)).unwrap();
+    let e = Engine::load(&f.paths).unwrap();
+    assert_eq!(
+        e.state.workers[&consumer].inputs,
+        [Input {
+            id: "pagination".into(),
+            producer: task * 100,
+            verifier: task * 100 + 1
+        }]
+    );
+    assert_eq!(e.state.tasks[&task].attempts, 4);
+}
+
+#[test]
+fn exclusive_resources_are_atomic_across_projects_and_uncertain_restarts() {
+    use mandoor::rehearsal::{Rehearsal, Trial};
+    let mut f = setup();
+    let mut owner = draft(f.web, &[Scenario::Approval]);
+    owner.work[0].assignment.exclusive = vec!["emulator".into()];
+    let mut another = draft(f.web, &[Scenario::Complete, Scenario::Pause]);
+    another.work[0].assignment.exclusive = vec!["test-db".into(), "emulator".into()];
+    another.work[1].assignment.exclusive = vec!["test-db".into()];
+    another.attempt_limit = Some(2);
+    let mut other = draft(f.api, &[Scenario::Complete]);
+    other.work[0].assignment.exclusive = vec!["emulator".into()];
+    let (task, second, third) = f
+        .engine
+        .commit(&f.paths, |e| {
+            let task = e.submit(&f.coord, owner, 0)?;
+            let second = e.submit(&f.coord, another.clone(), 0)?;
+            let third = e.submit(&f.coord, other, 0)?;
+            run(e);
+            Ok((task, second, third))
+        })
+        .unwrap();
+    let (a, b, c) = (task * 100, second * 100, third * 100);
+    let state = &f.engine.state;
+    assert_eq!(state.usage(f.web), (2, 1));
+    assert_eq!(state.usage(f.api), (0, 1));
+    assert_eq!(state.tasks[&second].attempts, 1);
+    assert_eq!(state.tasks[&third].attempts, 0);
+    assert_eq!(state.workers[&(b + 1)].status(), Status::Running);
+    for id in [b, c] {
+        let w = &state.workers[&id];
+        assert!(!w.reserves_resources());
+        assert!(
+            w.progress.message.contains("emulator")
+                && w.progress.message.contains(&format!("#{a}"))
+        );
+    }
+    let held = Rehearsal::prepare(
+        another,
+        &f.coord,
+        &state.projects[&f.web],
+        state.capacity(f.web).unwrap(),
+    )
+    .unwrap()
+    .project(Trial::default());
+    assert!(held.groups.is_empty());
+    assert_eq!(held.holds.len(), 2);
+    let key = reply(&state.workers[&a], Answer::Decision(true)).key();
+    f.engine
+        .commit(&f.paths, |e| {
+            e.record(1700, Change::ApprovalIntent(key))?;
+            e.cancel_worker(b + 1, b + 1, 1750)?;
+            Ok(())
+        })
+        .unwrap();
+    for now in [2000, 8000] {
+        let (mut e, _) = Engine::recover(&f.paths, now).unwrap();
+        e.commit(&f.paths, |e| e.tick(now)).unwrap();
+        assert_eq!(e.state.usage(f.web), (1, 1));
+        assert_eq!(e.state.workers[&a].status(), Status::Interrupted);
+        assert!(e.state.workers[&b].progress.message.contains("Interrupted"));
+        assert!(
+            e.transition(b, now, Status::Starting, "Bypass", None)
+                .is_err()
+        );
+        assert_eq!(e.state.tasks[&second].attempts, 1);
+        assert!(e.state.resource_wait(&["test-db".into()]).is_none());
+    }
+    let mut e = Engine::load(&f.paths).unwrap();
+    e.commit(&f.paths, |e| e.cancel_worker(a, a, 9000)).unwrap();
+    let (mut e, _) = Engine::recover(&f.paths, 9001).unwrap();
+    assert_eq!(e.state.workers[&b].status(), Status::Starting);
+    assert_eq!(e.state.tasks[&second].attempts, 2);
+    assert_eq!(e.state.workers[&c].status(), Status::Queued);
+    e.commit(&f.paths, |e| {
+        e.tick(9100)?;
+        e.tick(15000)
+    })
+    .unwrap();
+    assert_eq!(e.state.workers[&c].status(), Status::Starting);
+    assert_eq!(e.state.tasks[&third].attempts, 1);
+    assert_eq!(e.journal.events.iter().filter(|event|matches!(&event.change,Change::Progress(id,p) if *id==b && p.status==Status::Starting)).count(),1);
+}
+
+#[test]
+fn rehearsal_separates_contended_items_without_claiming_free_resources() {
+    use mandoor::rehearsal::{Rehearsal, Trial};
+    let f = setup();
+    let mut d = draft(f.web, &[Scenario::Complete; 3]);
+    for i in [0, 1] {
+        d.work[i].assignment.exclusive = vec!["emulator".into()];
+    }
+    let cap = f.engine.state.capacity(f.web).unwrap();
+    let plan =
+        Rehearsal::prepare(d, &f.coord, &f.engine.state.projects[&f.web], cap.clone()).unwrap();
+    assert_eq!(plan.project(Trial::default()).groups, [vec![0, 2], vec![1]]);
+    assert_eq!(
+        plan.project(Trial {
+            unavailable: Some(0),
+            ..Default::default()
+        })
+        .groups,
+        [vec![1, 2]]
+    );
+    assert_eq!(f.engine.state.capacity(f.web).unwrap(), cap);
+}
+
+#[test]
+fn review_first_group_and_ordering_match_the_actual_declared_dependencies() {
+    let f = setup();
+    let mut d = draft(
+        f.web,
+        &[
+            Scenario::Edit,
+            Scenario::Edit,
+            Scenario::Edit,
+            Scenario::Complete,
+        ],
+    );
+    d.work[0].scope = vec!["api".into(), "Cargo.lock".into()];
+    d.work[1].scope = vec!["api/generated".into(), "Cargo.lock".into()];
+    d.work[2].scope = vec!["api-docs".into()];
+    d.work[3].after = vec![1];
+    let conflicts = d.shared_writes();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].targets, ["Cargo.lock", "api/generated"]);
+    let cap = f.engine.state.capacity(f.web).unwrap();
+    let p = cap.first_round(&d, &[]).unwrap();
+    assert_eq!((p.occupied, p.free, p.starts), (0, 2, vec![0, 1]));
+    assert!(p.waits[0].1.contains("slot"));
+    d.work[1].after = vec![0];
+    assert!(d.shared_writes().is_empty());
+    let p = cap.first_round(&d, &[]).unwrap();
+    assert_eq!(p.starts, [0, 2]);
+    assert_eq!(p.waits[0].1, "Needs item 1");
+    d.work[0].assignment.exclusive = vec!["emulator".into()];
+    d.work[2].assignment.exclusive = vec!["emulator".into()];
+    let p = cap.first_round(&d, &[]).unwrap();
+    assert_eq!(p.starts, [0]);
+    assert!(p.waits[1].1.contains("emulator"));
+    d.work[2].assignment.exclusive.clear();
+    d.attempt_limit = Some(1);
+    assert!(
+        cap.first_round(&d, &[]).unwrap().waits[1]
+            .1
+            .contains("attempt")
+    );
+    d.work.clear();
+    assert!(cap.first_round(&d, &[]).is_err());
+}
+
+#[test]
+fn recent_decisions_follow_event_order_only_for_the_open_revision() {
+    use mandoor::{
+        results::recent_decisions,
+        timeline::{Outcome, Receipt, Timeline},
+    };
+    let timeline = Timeline {
+        task: 4,
+        revision: 40,
+        bars: vec![],
+        entries: vec![],
+        receipts: (1..=7)
+            .map(|id| {
+                (
+                    id,
+                    Receipt {
+                        event: 40 - id,
+                        at: 100,
+                        outcome: Outcome::ApprovalConfirmed,
+                    },
+                )
+            })
+            .collect(),
+    };
+    assert!(recent_decisions(5, 40, &timeline).is_none());
+    assert!(recent_decisions(4, 41, &timeline).is_none());
+    let latest = recent_decisions(4, 40, &timeline).unwrap();
+    assert_eq!(
+        latest.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(timeline.receipts.len(), 7);
+}
+
+#[test]
+fn a_smaller_team_keeps_every_result_and_its_independent_check() {
+    use mandoor::{
+        criteria::{Criterion, Output},
+        team::{Need, Smaller},
+    };
+    let f = setup();
+    // Contract, its check, Go, Flutter, tester, reviewer.
+    let mut d = draft(f.web, &[Scenario::Complete; 6]);
+    d.work[2].scope = vec!["api".into()];
+    d.work[3].scope = vec!["apps/shop".into()];
+    for (item, after) in [
+        (1, vec![0]),
+        (2, vec![1]),
+        (3, vec![1]),
+        (4, vec![2, 3]),
+        (5, vec![2, 3]),
+    ] {
+        d.work[item].after = after;
+    }
+    let result = |text: &str, owner, verifier| Criterion {
+        text: text.into(),
+        check: "Run it".into(),
+        owner: Some(owner),
+        verifier: Some(verifier),
+        output: None,
+    };
+    d.criteria = vec![
+        result("The contract covers paging", 0, 1),
+        result("The server pages", 2, 4),
+        result("The app pages", 3, 4),
+    ];
+    d.criteria[0].output = Some(Output {
+        id: "contract".into(),
+        consumers: vec![2, 3],
+    });
+    assert!(d.smaller().is_empty(), "Every item has a reason");
+    let needs = d.needs();
+    assert_eq!(
+        needs[1],
+        [Need::Checks(0), Need::SuppliesTo(2), Need::SuppliesTo(3)]
+    );
+    assert!(needs[5].contains(&Need::Reviews(3)));
+
+    // Without the server result, only the server item loses its reason.
+    d.criteria.remove(1);
+    d.criteria[0].output.as_mut().unwrap().consumers = vec![3];
+    assert_eq!(d.smaller(), [Smaller::Without(2)]);
+    let small = d.with(&Smaller::Without(2));
+    assert_eq!(small.work.len(), 5);
+    assert_eq!(small.work[3].after, [2]);
+    assert_eq!(small.work[4].after, [2]);
+    assert_eq!(small.criteria[0].output.as_ref().unwrap().consumers, [2]);
+    assert_eq!(
+        (small.criteria[1].owner, small.criteria[1].verifier),
+        (Some(2), Some(3))
+    );
+    small.ready().unwrap();
+    assert!(small.smaller().is_empty(), "Review and tests stay");
+    // Nothing says what the task needs without results.
+    d.criteria.clear();
+    assert!(d.smaller().is_empty());
+}
+
+#[test]
+fn one_worker_can_continue_its_own_edit_but_never_checks_it() {
+    use mandoor::{criteria::Criterion, team::Smaller};
+    let f = setup();
+    let mut d = draft(f.web, &[Scenario::Edit, Scenario::Edit, Scenario::Complete]);
+    d.work[0].scope = vec!["src/api".into()];
+    d.work[1].scope = vec!["src/api/paging".into(), "docs".into()];
+    d.work[0].assignment.instructions = "Add paging.".into();
+    d.work[1].assignment.instructions = "Document paging.".into();
+    d.work[1].assignment.exclusive = vec!["port-1".into()];
+    d.work[1].after = vec![0];
+    d.work[2].after = vec![0, 1];
+    d.criteria = vec![Criterion {
+        text: "Paging works".into(),
+        check: "Run it".into(),
+        owner: Some(1),
+        verifier: Some(2),
+        output: None,
+    }];
+    let both = Smaller::Combine(0, 1);
+    assert_eq!(d.smaller(), std::slice::from_ref(&both));
+    let small = d.with(&both);
+    assert_eq!(small.work.len(), 2);
+    let one = &small.work[0];
+    assert_eq!(
+        one.assignment.instructions,
+        "Add paging.\n\nDocument paging."
+    );
+    assert_eq!(one.scope, ["src/api", "src/api/paging", "docs"]);
+    assert_eq!(one.assignment.exclusive, ["port-1"]);
+    assert!(one.after.is_empty());
+    assert_eq!(small.work[1].after, [0]);
+    assert_eq!(
+        (small.criteria[0].owner, small.criteria[0].verifier),
+        (Some(0), Some(1))
+    );
+    small.ready().unwrap();
+
+    // Without a result for the first edit, both proposals apply to it.
+    let mut loose = d.clone();
+    loose.work[1].after.clear();
+    assert_eq!(loose.smaller(), [both.clone(), Smaller::Without(0)]);
+
+    // The order in the list does not matter.
+    let mut reversed = d.clone();
+    reversed.work.swap(0, 1);
+    reversed.work[0].after = vec![1];
+    reversed.work[1].after.clear();
+    reversed.criteria[0].owner = Some(0);
+    let change = Smaller::Combine(1, 0);
+    assert_eq!(reversed.smaller(), std::slice::from_ref(&change));
+    let same = reversed.with(&change);
+    assert_eq!(same.work, small.work);
+    assert_eq!(same.criteria, small.criteria);
+
+    let refused = |change: fn(&mut Draft)| {
+        let mut other = d.clone();
+        change(&mut other);
+        assert!(other.smaller().is_empty(), "{:?}", other.smaller());
+    };
+    // An explicit choice, separate files, work in between, a check of the
+    // first edit and somebody who needs only one of them.
+    refused(|d| d.work[1].assignment.agent = Some("codex".into()));
+    refused(|d| d.work[1].scope = vec!["docs".into()]);
+    refused(|d| d.work[1].scenario = Scenario::SlowEdit);
+    refused(|d| d.work[2].after = vec![0]);
+    refused(|d| {
+        d.work[2].after = vec![0];
+        d.work[1].after = vec![2];
+    });
+    refused(|d| {
+        d.criteria[0].owner = Some(0);
+        d.criteria[0].verifier = Some(1);
+    });
+
+    // A question reaches every worker.
+    d.mode = RunMode::Ask;
+    assert_eq!(d.smaller().len(), 3);
+    assert_eq!(d.with(&Smaller::Only(2)).work.len(), 1);
+}
+
+/// Two workers that need 600 tokens each share 1,000.
+#[test]
+fn a_shared_token_budget_admits_work_once_and_survives_a_restart() {
+    use mandoor::budget::{OUTPUT_ALLOWANCE, need};
+    let mut f = setup();
+    let budget_draft = |f: &Fixture| {
+        let mut d = draft(f.web, &[Scenario::Pause, Scenario::Pause]);
+        let role = &d.work[0].assignment;
+        let project = &f.engine.state.projects[&f.web];
+        let context = project.resolve(&f.coord, role).unwrap().context.len();
+        d.description = "x".repeat((600 - OUTPUT_ALLOWANCE as usize) * 4 - context);
+        d.token_budget = Some(1_000);
+        d
+    };
+    let d = budget_draft(&f);
+    let task = f.engine.submit(&f.coord, d, 1).unwrap();
+    f.engine.commit(&f.paths, |e| e.tick(2)).unwrap();
+    let (first, second) = (task * 100, task * 100 + 1);
+    let spent = |e: &Engine| e.state.spent(&e.state.tasks[&task]);
+    assert_eq!(spent(&f.engine).running, 600);
+    let waiting = &f.engine.state.workers[&second];
+    assert_eq!(waiting.status(), Status::Queued);
+    let why = &waiting.progress.reason.as_ref().unwrap().text;
+    assert!(why.contains("Needs 600 tokens and 400 are free"), "{why}");
+    // The running report may still free enough, so nobody has to decide.
+    assert_eq!(
+        f.engine.state.awaiting_tokens(&f.engine.state.tasks[&task]),
+        None
+    );
+
+    let mut e = Engine::load(&f.paths).unwrap();
+    assert_eq!(spent(&e).running, 600);
+    let usage = TokenUsage {
+        input_tokens: 300,
+        output_tokens: 50,
+        cached_input_tokens: Some(100),
+    };
+    for _ in 0..2 {
+        e.commit(&f.paths, |e| e.report_tokens(first, usage.clone(), 10))
+            .unwrap();
+        e.commit(&f.paths, |e| e.tick(11)).unwrap();
+    }
+    assert_eq!((spent(&e).reported, spent(&e).running), (350, 600));
+    assert_ne!(e.state.workers[&second].status(), Status::Queued);
+    let count = |e: &Engine, kind: fn(&Change) -> bool| {
+        e.journal
+            .events
+            .iter()
+            .filter(|event| kind(&event.change))
+            .count()
+    };
+    assert_eq!(count(&e, |c| matches!(c, Change::TokensReported(..))), 1);
+    assert_eq!(count(&e, |c| matches!(c, Change::TokensReserved(..))), 2);
+    assert!(e.record(12, Change::TokensReported(first, usage)).is_err());
+    assert_eq!(need("mock", 800), Some(600));
+    assert_eq!(need("codex", 800), None, "No counter means unknown");
+
+    // Work that stopped without a report keeps its reservation.
+    let mut f = setup();
+    let d = budget_draft(&f);
+    let task = f.engine.submit(&f.coord, d, 1).unwrap();
+    f.engine.tick(2).unwrap();
+    let (first, second) = (task * 100, task * 100 + 1);
+    let session = f.engine.state.workers[&first].session;
+    f.engine.cancel_worker(first, session, 3).unwrap();
+    let state = &f.engine.state;
+    let spent = state.spent(&state.tasks[&task]);
+    assert_eq!(
+        (spent.missing, spent.without_report, spent.reported),
+        (600, 1, 0)
+    );
+    assert_eq!(state.workers[&second].status(), Status::Queued);
+    assert_eq!(
+        state.display_status(&state.workers[&second]),
+        Status::WaitingApproval
+    );
+    assert_eq!(state.awaiting_tokens(&state.tasks[&task]), Some(1_200));
+    for (from, to) in [(900, 1_200), (1_000, 1_000), (1_000, 0)] {
+        assert!(
+            f.engine
+                .record(4, Change::BudgetRaised(task, from, to))
+                .is_err()
+        );
+    }
+    f.engine
+        .record(4, Change::BudgetRaised(task, 1_000, 1_200))
+        .unwrap();
+    f.engine.schedule(4).unwrap();
+    assert_eq!(f.engine.state.workers[&second].status(), Status::Starting);
+}
+
+#[test]
+fn simulated_usage_is_reported_only_with_a_budget() {
+    for budget in [None, Some(100_000)] {
+        let mut f = setup();
+        let mut d = draft(
+            f.web,
+            &[Scenario::Complete, Scenario::Fail, Scenario::Crash],
+        );
+        d.token_budget = budget;
+        let task = f.engine.submit(&f.coord, d, 1).unwrap();
+        for now in [2, 3, 1_500, 6_000, 12_000, 18_000, 24_000] {
+            f.engine.tick(now).unwrap();
+        }
+        let state = &f.engine.state;
+        let done = &state.workers[&(task * 100)];
+        assert_eq!(done.status(), Status::Completed);
+        assert_eq!(done.token_usage.is_some(), budget.is_some());
+        // A crashed session reports nothing, and that is not zero.
+        let spent = state.spent(&state.tasks[&task]);
+        assert_eq!(spent.total() > spent.reported, budget.is_some());
+        // A retry is a new start. What the failed attempt used still counts.
+        let failed = &state.workers[&(task * 100 + 1)];
+        assert_eq!((failed.status(), spent.replaced), (Status::Failed, 0));
+        let used = failed.token_usage.as_ref().map_or(0, TokenUsage::total);
+        f.engine.retry(task * 100 + 1, 24_001).unwrap();
+        let after = f.engine.state.spent(&f.engine.state.tasks[&task]);
+        assert_eq!((after.replaced, after.reported), (used, spent.reported));
+        // The list names every start, with the same total and no invented zero.
+        let state = &f.engine.state;
+        let listed = state.attempt_tokens(&state.tasks[&task]);
+        let sum: u64 = (listed.iter())
+            .filter_map(|(_, u)| u.map(TokenUsage::total))
+            .sum();
+        assert_eq!(sum, after.reported);
+        if budget.is_some() {
+            let silent = listed.iter().filter(|(_, usage)| usage.is_none());
+            assert!(silent.clone().any(|(w, _)| w.scenario == Scenario::Crash));
+            assert!(
+                listed
+                    .iter()
+                    .any(|(w, u)| w.replaced_by.is_some() && u.is_some())
+            );
+        } else {
+            assert!(listed.is_empty());
+        }
+        assert_eq!(after.running > 0, budget.is_some());
+    }
+    let f = setup();
+    let mut d = draft(f.web, &[Scenario::Complete; 2]);
+    d.token_budget = Some(1_000);
+    let cap = f.engine.state.capacity(f.web).unwrap();
+    let round = cap.first_round(&d, &[600, 600]).unwrap();
+    assert_eq!(round.starts, [0]);
+    assert!(round.waits[0].1.contains("600 tokens and 400 remain"));
+    d.token_budget = Some(0);
+    assert!(cap.first_round(&d, &[]).is_err());
+}
+
+#[test]
+fn ended_runs_are_compared_by_their_inputs_first() {
+    use mandoor::runs::compare_runs;
+    let mut f = setup();
+    let launch = |f: &mut Fixture, text: &str, steps: &[Scenario]| {
+        let mut d = draft(f.web, steps);
+        d.description = text.into();
+        d.token_budget = Some(100_000);
+        f.engine.submit(&f.coord, d, 1).unwrap()
+    };
+    let twice = [Scenario::Complete; 2];
+    let a = launch(&mut f, "Export orders", &twice);
+    let b = launch(&mut f, "Export orders", &twice);
+    let other = launch(&mut f, "Import orders", &[Scenario::Fail]);
+    let compare = |f: &Fixture, left, right| {
+        compare_runs(&f.engine.state, &f.engine.journal.events, left, right)
+    };
+    let running = compare(&f, a, b).unwrap_err().to_string();
+    assert!(running.contains("has not ended"), "{running}");
+    for now in (1..40).map(|n| n * 1_000) {
+        f.engine.tick(now).unwrap();
+    }
+    let state = &f.engine.state;
+    let listed: Vec<_> = (state.comparable(&state.tasks[&a]).iter())
+        .map(|task| task.id)
+        .collect();
+    assert_eq!(listed, [other, b]);
+
+    // Equal inputs allow differences, and every start reported its tokens.
+    let runs = compare(&f, a, b).unwrap();
+    assert!(runs.inputs.iter().all(|row| row.same), "{:?}", runs.inputs);
+    assert!(runs.mismatches.is_empty() && runs.simulated);
+    assert!(runs.measures.iter().all(|m| m.difference.is_some()));
+    let tokens = runs.measures.last().unwrap();
+    assert_eq!(tokens.difference.as_deref(), Some("Same"));
+    assert!(tokens.left.parse::<u64>().unwrap() > 0);
+
+    // Another brief is named, and no number is compared.
+    let runs = compare(&f, a, other).unwrap();
+    let changed: Vec<_> = (runs.inputs.iter().filter(|row| !row.same))
+        .map(|row| row.name.as_str())
+        .collect();
+    assert!(changed.contains(&"Brief") && changed.contains(&"Assignment 2"));
+    assert_eq!(runs.mismatches.len(), 2, "{:?}", runs.mismatches);
+    let same = |name: &str| runs.inputs.iter().any(|row| row.name == name && row.same);
+    assert!(same("Workflow"));
+    assert!(runs.measures.iter().all(|m| m.difference.is_none()));
+    assert!(compare(&f, a, a).is_err() && compare(&f, a, 999_999).is_err());
+
+    // Every number that needs an explanation leads to an attempt of its run.
+    let failed = f.engine.state.tasks[&other].workers[0];
+    f.engine.retry(failed, 41_000).unwrap();
+    let again = f.engine.state.workers[&failed].replaced_by.unwrap();
+    for now in (42..80).map(|n| n * 1_000) {
+        f.engine.tick(now).unwrap();
+    }
+    let runs = compare(&f, a, other).unwrap();
+    let replaced = format!("Replaced by #{again}");
+    assert!(
+        (runs.evidence.iter())
+            .any(|e| (e.task, e.worker) == (other, failed) && e.reason == replaced)
+    );
+    for e in &runs.evidence {
+        assert!(f.engine.state.tasks[&e.task].workers.contains(&e.worker));
+    }
+}
+#[test]
+fn an_event_is_found_in_the_timeline_of_its_task() {
+    let mut f = setup();
+    let old = f
+        .engine
+        .submit(&f.coord, draft(f.web, &[Scenario::Fail]), 1)
+        .unwrap();
+    let new = f
+        .engine
+        .submit(&f.coord, draft(f.web, &[Scenario::Complete]), 2)
+        .unwrap();
+    for now in [3, 1_500, 6_000, 12_000] {
+        f.engine.tick(now).unwrap();
+    }
+    f.engine.retry(old * 100, 12_001).unwrap();
+    let state = &f.engine.state;
+    let events = &f.engine.journal.events;
+    let find = |id| mandoor::timeline::find(events, state.tasks.values(), id);
+    for task in [old, new] {
+        for entry in mandoor::timeline::build(events, task).entries {
+            let found = find(entry.event);
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                (found[0].task, found[0].event, found[0].at),
+                (task, entry.event, entry.at)
+            );
+        }
+    }
+    // The project was saved by an event too, but no task shows it.
+    let project = events
+        .iter()
+        .find(|e| matches!(e.change, Change::Project(_)))
+        .unwrap();
+    assert!(find(project.id).is_empty() && find(999_999).is_empty());
+}
+#[test]
+fn a_search_names_the_attempts_that_match() {
+    let mut f = setup();
+    let launch = |f: &mut Fixture, text: &str| {
+        let mut d = draft(f.web, &[Scenario::Fail, Scenario::Complete]);
+        d.description = text.into();
+        f.engine.submit(&f.coord, d, 1).unwrap()
+    };
+    let old = launch(&mut f, "Export archived orders");
+    let new = launch(&mut f, "Import orders 42");
+    for now in [2, 3, 1_500, 6_000, 12_000] {
+        f.engine.tick(now).unwrap();
+    }
+    let worker = old * 100;
+    f.engine.retry(worker, 12_001).unwrap();
+    let state = &f.engine.state;
+    let tasks = |query: &str| {
+        state
+            .search(query)
+            .iter()
+            .map(|hit| hit.task)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tasks("ORDERS"), [new, old]);
+    assert_eq!(tasks("orders archived"), [old]);
+    assert_eq!(tasks(&format!("#{old}")), [old]);
+    assert!(tasks("").is_empty() && tasks("archived import").is_empty());
+    // An ID names one attempt, also after a retry replaced it.
+    let hits = state.search(&format!("{worker}"));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].attempts, [(worker, "Attempt ID".to_owned())]);
+    assert!(state.workers[&worker].replaced_by.is_some());
+    // A role lists every attempt with it.
+    let role = state.workers[&worker].config.name.clone();
+    let hits = state.search(&format!("archived {role}"));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].attempts.len(), state.tasks[&old].workers.len());
+    // Two words about attempts must describe the same one.
+    assert!(state.search(&format!("{worker} {}", worker + 1)).is_empty());
 }

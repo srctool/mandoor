@@ -82,11 +82,62 @@ impl Ui {
         if status == Status::WaitingApproval && self.view.state.awaiting_release(task) {
             links = links.child(tasks::review_release(id, &task.project_name, cx));
         }
+        if status == Status::WaitingApproval && self.view.state.awaiting_attempt(task) {
+            links = links.child(button(
+                format!("attempt-review-{id}"),
+                "Review attempt limit",
+                false,
+                cx,
+                move |ui, _| ui.go(Page::Task(id)),
+            ));
+        }
+        let starts = self.view.state.waiting_starts(task).count();
+        if status == Status::WaitingApproval && starts > 0 {
+            links = links.child(button(
+                format!("starts-review-{id}"),
+                format!(
+                    "Review {starts} waiting start{}",
+                    if starts == 1 { "" } else { "s" }
+                ),
+                false,
+                cx,
+                move |ui, _| ui.go(Page::Task(id)),
+            ));
+        }
+        let repeated = (task.workers.iter()).any(|id| {
+            self.view
+                .state
+                .repeated_failure(&self.view.state.workers[id])
+                .is_some()
+        });
+        if status == Status::WaitingInput && repeated {
+            links = links.child(button(
+                format!("failures-review-{id}"),
+                "Review repeated failure",
+                false,
+                cx,
+                move |ui, _| ui.go(Page::Task(id)),
+            ));
+        }
+        if status == Status::WaitingApproval && self.view.state.awaiting_tokens(task).is_some() {
+            links = links.child(button(
+                format!("tokens-review-{id}"),
+                "Review token budget",
+                false,
+                cx,
+                move |ui, _| ui.go(Page::Task(id)),
+            ));
+        }
         for worker in task
             .workers
             .iter()
             .map(|id| &self.view.state.workers[id])
-            .filter(|w| w.replaced_by.is_none() && self.view.state.display_status(w) == status)
+            .filter(|w| {
+                w.replaced_by.is_none()
+                    && !self.view.state.needs_allowance(w)
+                    && self.view.state.repeated_failure(w).is_none()
+                    && self.view.state.display_status(w) == status
+            })
         {
             let target = worker.id;
             let label = if worker.needs_consent() {
@@ -173,6 +224,28 @@ impl Ui {
                 } else {
                     ("Confirm", "Decline")
                 };
+                let lines = self.view.state.disclosure(w, r);
+                let stated = !lines.is_empty();
+                let area = area
+                    .children(lines.into_iter().map(|line| {
+                        row()
+                            .items_start()
+                            .child(hint(line.label, cx).w(px(150.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .when(line.notice, |d| d.text_color(cx.theme().warning))
+                                    .child(line.text),
+                            )
+                    }))
+                    .when(stated, |area| {
+                        area.child(hint(
+                            "These are statements of the agent. Mandoor has not checked them.",
+                            cx,
+                        ))
+                    });
                 area.child(
                     row()
                         .flex_wrap()

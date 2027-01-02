@@ -51,6 +51,11 @@ fn main() -> Result<()> {
             };
             mandoor::workspace::check_merge(&paths, next()?, next()?)?;
         }
+        Some("--base-check") => {
+            let task = std::env::args().nth(2);
+            let task = task.ok_or_else(|| anyhow::anyhow!("Missing task ID"))?;
+            mandoor::workspace::check_base(&paths, task.parse()?)?;
+        }
         Some("--status") => {
             let view = runtime::connect(&paths)?.view.unwrap();
             println!(
@@ -98,9 +103,72 @@ fn main() -> Result<()> {
                 ..Default::default()
             })?;
             println!(
-                "{NAME} · {} {version} · CLI options found. Sign-in and execution untested.",
-                provider.label()
+                "{NAME} · {} {version} · CLI options found. Sign-in and execution untested. {}",
+                provider.label(),
+                provider.run_limit()
             );
+        }
+        Some(command @ ("--check-coordinator" | "--simulate-workflow")) => {
+            use mandoor::config::{Coordinator, Project};
+            use std::io::Read;
+            let mut args = std::env::args_os().skip(2);
+            let mut folder = || -> Result<std::path::PathBuf> {
+                let dir = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("Supply a coordinator folder and a project for simulation")
+                })?;
+                Ok(std::path::Path::new(&dir).canonicalize()?)
+            };
+            let c = Coordinator::load(&folder()?)?;
+            println!(
+                "{NAME} · {} · {} roles · {} profiles · {} skills · {} workflows",
+                c.name,
+                c.roles.len(),
+                c.agents.len(),
+                c.catalog.skill_count(),
+                c.catalog.presets().count()
+            );
+            if command == "--simulate-workflow" {
+                let mut project = Project {
+                    root: folder()?,
+                    name: "Simulation".into(),
+                    agent: Some(mandoor::config::MOCK.into()),
+                    ..Default::default()
+                };
+                project.validate()?;
+                use mandoor::{evidence::Technology, workflow::ModuleSelection};
+                let mut choice = None;
+                let mut selected = ModuleSelection::new();
+                while let Some(arg) = args.next() {
+                    let option = arg
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("Expected a workflow ID or module flag"))?;
+                    if !option.starts_with('-') && choice.is_none() {
+                        choice = Some(option.to_owned());
+                        continue;
+                    }
+                    let tech = Technology::ALL.into_iter().find(|t| t.flag() == option)
+                        .ok_or_else(|| anyhow::anyhow!("Supply one optional workflow ID and --flutter, --go, --rust or --node folders"))?;
+                    let folder = args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("Missing folder after {option}"))?;
+                    anyhow::ensure!(
+                        selected.insert(tech, folder.into()).is_none(),
+                        "Choose {option} once"
+                    );
+                }
+                let mut text = String::new();
+                std::io::stdin()
+                    .take(64 * 1024 + 1)
+                    .read_to_string(&mut text)?;
+                let result =
+                    c.simulate_with_modules(&project, &text, choice.as_deref(), &selected)?;
+                println!("{}", result.summary);
+            } else {
+                anyhow::ensure!(args.next().is_none(), "Expected one coordinator folder");
+                for (id, name) in c.catalog.presets() {
+                    println!("{id} · {name}");
+                }
+            }
         }
         Some("--check-config") => {
             let c = mandoor::config::Coordinator::selected(&paths)?
@@ -126,7 +194,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "desktop")]
         Some("--smoke") => ui::smoke(paths),
         _ => bail!(
-            "Usage: mandoor [--status | --check-config | --check-provider <claude|hermes> <path> | --check-codex [path] | --version | --request]"
+            "Usage: mandoor [--status | --check-config | --check-coordinator <folder> | --simulate-workflow <coordinator> <project> [id] [--flutter <folder>] [--go <folder>] [--rust <folder>] [--node <folder>] | --check-provider <claude|hermes> <path> | --check-codex [path] | --version | --request]"
         ),
     }
     Ok(())

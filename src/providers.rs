@@ -1,5 +1,8 @@
 //! Installation checks for the next two adapters. These operations never
 //! accept task context. A working CLI says nothing about tool isolation.
+mod claude_control;
+pub mod gateway;
+pub(crate) mod isolation;
 pub mod stream;
 #[cfg(test)]
 mod trials;
@@ -14,7 +17,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
-    process::{ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -113,6 +116,19 @@ impl Provider {
         }
     }
 
+    /// Identify what remains unverified even when the installed executable
+    /// exposes all the expected command options.
+    pub fn run_limit(self) -> &'static str {
+        match self {
+            Self::Claude => {
+                "Before live runs, Mandoor still needs to verify hook, project file and session isolation."
+            }
+            Self::Hermes => {
+                "Closing Hermes chat can leave work running on its gateway. Mandoor needs confirmation that tools are off and cancellations have finished."
+            }
+        }
+    }
+
     fn filename(self) -> String {
         format!("{}{}", self.id(), std::env::consts::EXE_SUFFIX)
     }
@@ -126,6 +142,8 @@ impl Provider {
                 "--tools",
                 "--verbose",
                 "--restricted",
+                "--include-hook-events",
+                "--setting-sources",
                 "--safe-mode",
                 "--strict-mcp-config",
                 "--no-session-persistence",
@@ -214,6 +232,9 @@ impl Provider {
                 "--tools",
                 "",
                 "--restricted",
+                "--include-hook-events",
+                "--setting-sources",
+                "",
                 "--safe-mode",
                 "--strict-mcp-config",
                 "--no-session-persistence",
@@ -288,7 +309,8 @@ impl Provider {
         let name = self.label();
         let via = target.map_or_else(String::new, |id| format!(" via {id}"));
         Ok(format!(
-            "{name}{via} · {model} · Preview only. No prompt will be sent."
+            "{name}{via} · {model} · Preview only. No prompt will be sent. {}",
+            self.run_limit()
         ))
     }
 
@@ -298,10 +320,19 @@ impl Provider {
     }
 
     pub fn inspect_until(self, install: &Installation, cancelled: &AtomicBool) -> Result<String> {
+        self.inspect_in(install, cancelled, None)
+    }
+
+    fn inspect_in(
+        self,
+        install: &Installation,
+        cancelled: &AtomicBool,
+        trial: Option<&isolation::TrialDirectories>,
+    ) -> Result<String> {
         self.validate(install)?;
         let dir = tempfile::tempdir()?;
         let exe = install.path.canonicalize()?;
-        let run = |args: &[&str]| probe(self, &exe, dir.path(), args, cancelled);
+        let run = |args: &[&str]| probe(self, &exe, dir.path(), args, cancelled, trial);
         let output = run(&["--version"])?;
         let version = self.version(&output)?.to_owned();
         let help = match self {
@@ -330,6 +361,15 @@ impl Provider {
     }
 
     pub fn signed_in_until(self, install: &Installation, cancelled: &AtomicBool) -> Result<bool> {
+        self.check_login(install, cancelled, None)
+    }
+
+    fn check_login(
+        self,
+        install: &Installation,
+        cancelled: &AtomicBool,
+        trial: Option<&isolation::TrialDirectories>,
+    ) -> Result<bool> {
         self.validate(install)?;
         let dir = tempfile::tempdir()?;
         let exe = install.path.canonicalize()?;
@@ -343,8 +383,8 @@ impl Provider {
                     .context("Enter a Hermes provider ID to check sign-in")?,
             ),
         }
-        let output =
-            probe(self, &exe, dir.path(), &args, cancelled).context("Cannot confirm sign-in")?;
+        let output = probe(self, &exe, dir.path(), &args, cancelled, trial)
+            .context("Cannot confirm sign-in")?;
         self.parse_status(&output, install.provider.as_deref())
     }
 
@@ -402,13 +442,47 @@ impl Provider {
 
 impl Pinned {
     /// Checks the options and sign-in again right before the launch.
-    pub(crate) fn probe(&self, provider: Provider, cancelled: &AtomicBool) -> Result<()> {
-        provider.inspect_until(&self.install, cancelled)?;
+    pub(crate) fn probe(
+        &self,
+        provider: Provider,
+        model: &str,
+        cancelled: &AtomicBool,
+        trial: Option<&isolation::TrialDirectories>,
+    ) -> Result<()> {
         ensure!(
-            provider.signed_in_until(&self.install, cancelled)?,
-            "{} is signed out. Sign in with its CLI in your terminal.",
-            provider.label()
+            trial.is_some() == (provider == Provider::Claude),
+            "Missing provider isolation"
         );
+        provider.inspect_in(&self.install, cancelled, trial)?;
+        if let Some(trial) = trial {
+            let plugins = probe(
+                provider,
+                self.binary.path(),
+                trial.work(),
+                &isolation::plugins(),
+                cancelled,
+                Some(trial),
+            )?;
+            isolation::check_plugins(&plugins)?;
+            trial.verify()?;
+            let mut cmd = command(provider, self.binary.path(), trial.work());
+            trial.apply(&mut cmd);
+            claude_control::prepare(&mut cmd, model)?;
+            let report = run_diagnostic(provider, cmd, &[], cancelled, Some(trial))?;
+            claude_control::Report::read(&report)?.check(model)?;
+        }
+        let signed_in = provider.check_login(&self.install, cancelled, trial)?;
+        if !signed_in {
+            if trial.is_some() {
+                bail!(
+                    "Claude Code sign-in is unavailable in the isolated profile. Nothing was sent."
+                );
+            }
+            bail!(
+                "{} is signed out. Sign in with its CLI in your terminal.",
+                provider.label()
+            );
+        }
         Ok(())
     }
     pub(crate) fn command(&self, provider: Provider, dir: &Path, model: &str) -> Command {
@@ -441,11 +515,26 @@ fn probe(
     dir: &Path,
     args: &[&str],
     cancelled: &AtomicBool,
+    trial: Option<&isolation::TrialDirectories>,
+) -> Result<String> {
+    let mut cmd = command(provider, exe, dir);
+    if let Some(trial) = trial {
+        trial.verify()?;
+        trial.apply(&mut cmd);
+    }
+    cmd.args(args);
+    run_diagnostic(provider, cmd, args, cancelled, trial)
+}
+
+fn run_diagnostic(
+    provider: Provider,
+    mut cmd: Command,
+    args: &[&str],
+    cancelled: &AtomicBool,
+    trial: Option<&isolation::TrialDirectories>,
 ) -> Result<String> {
     const LIMIT: u64 = 256 * 1024;
-    let mut cmd = command(provider, exe, dir);
-    cmd.args(args);
-    supervise(
+    let (status, output) = supervise(
         &mut cmd,
         cancelled,
         Some(Duration::from_secs(10)),
@@ -455,7 +544,22 @@ fn probe(
             ensure!(bytes.len() <= LIMIT as usize, "CLI check output too large");
             String::from_utf8(bytes).context("Invalid CLI output")
         },
-    )
+    )?;
+    if let Some(trial) = trial {
+        trial.verify()?;
+    }
+    // Claude 2.1.358 returns 1 for an empty profile. Only its explicit
+    // signed-out JSON is meaningful on that exit. Never accept a failed
+    // command as positive authentication, even if it wrote a valid payload.
+    ensure!(
+        status.success()
+            || (provider == Provider::Claude
+                && args == ["auth", "status", "--json"]
+                && status.code() == Some(1)
+                && matches!(provider.parse_status(&output, None), Ok(false))),
+        "CLI exited unsuccessfully"
+    );
+    Ok(output)
 }
 
 fn command(provider: Provider, exe: &Path, dir: &Path) -> Command {
@@ -502,14 +606,14 @@ fn command(provider: Provider, exe: &Path, dir: &Path) -> Command {
 }
 
 /// A complete payload alone is insufficient. Wait for both EOF and a
-/// successful exit. A failed decoder, cancellation or an expired deadline
+/// process exit. The diagnostic must check the exit status. A failed decoder, cancellation or an expired deadline
 /// drops the owned process tree even when the child is blocked on stdout.
 fn supervise<T: Send + 'static>(
     cmd: &mut Command,
     cancelled: &AtomicBool,
     timeout: Option<Duration>,
     decode: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
-) -> Result<T> {
+) -> Result<(ExitStatus, T)> {
     ensure!(!cancelled.load(Ordering::Relaxed), "CLI cancelled");
     let mut child = Owned::spawn(cmd).context("Cannot start CLI")?;
     let stdout = child
@@ -536,15 +640,14 @@ fn supervise<T: Send + 'static>(
         if exited.is_none()
             && let Some(status) = child.try_wait()?
         {
-            ensure!(status.success(), "CLI exited unsuccessfully");
-            exited = Some(Instant::now());
+            exited = Some((status, Instant::now()));
         }
-        if let Some(end) = exited {
+        if let Some((status, end)) = exited {
             // A short-lived helper can exit immediately after the parent.
             if child.empty()
                 && let Some(result) = output.take()
             {
-                return Ok(result);
+                return Ok((status, result));
             }
             ensure!(
                 end.elapsed() < Duration::from_secs(2),

@@ -256,7 +256,7 @@ pub(in crate::ui) async fn smoke(handle: AnyWindowHandle, entity: &Entity<Ui>, c
             event.text = "Repeated progress".into();
             event.worker = Some(first.worker);
         }
-        ui.timeline.receive(sample.clone());
+        ui.timeline.receive(sample.clone(), cx);
         ui.timeline.large_text = true;
         assert_eq!(groups(&ui.timeline.visible()).count(), 496);
         ui.task_scroll.scroll_to_bottom();
@@ -314,7 +314,7 @@ pub(in crate::ui) async fn smoke(handle: AnyWindowHandle, entity: &Entity<Ui>, c
         new.text = "Unseen update".into();
         new.event += 1;
         sample.entries.push(new);
-        v.receive(sample);
+        v.receive(sample, cx);
         cx.notify();
         position
     });
