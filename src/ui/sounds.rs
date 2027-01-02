@@ -13,6 +13,10 @@ pub(super) struct Ears {
     silent: bool,
     /// The last choice, for tests.
     pub(super) heard: Option<Event>,
+    #[cfg(any(windows, target_os = "linux"))]
+    player: mandoor::sounds::Player,
+    #[cfg(target_os = "linux")]
+    pub(super) menu: Option<async_channel::Sender<status_icon::Action>>,
     #[cfg(target_os = "macos")]
     playing: Option<objc2::rc::Retained<objc2_app_kit::NSSound>>,
 }
@@ -75,6 +79,12 @@ pub(super) async fn toggle_mute(paths: Paths, cx: &mut AsyncApp) -> Result<()> {
 impl Ears {
     pub(super) fn choose(&mut self, sounds: Sounds) {
         status_icon::show_muted(sounds.muted);
+        #[cfg(target_os = "linux")]
+        if self.sounds.muted != sounds.muted
+            && let Some(menu) = &self.menu
+        {
+            let _ = menu.try_send(status_icon::Action::RefreshMute(sounds.muted));
+        }
         self.sounds = sounds;
     }
     pub(super) fn muted(&self) -> bool {
@@ -91,8 +101,10 @@ impl Ears {
     fn start(&mut self, event: Event) {
         self.playing = start(event, self.sounds.volume);
     }
-    #[cfg(not(target_os = "macos"))]
-    fn start(&mut self, _: Event) {}
+    #[cfg(any(windows, target_os = "linux"))]
+    fn start(&mut self, event: Event) {
+        self.player.play(event, self.sounds.volume);
+    }
 }
 #[cfg(target_os = "macos")]
 fn start(event: Event, volume: u8) -> Option<objc2::rc::Retained<objc2_app_kit::NSSound>> {
@@ -107,8 +119,9 @@ impl Ui {
     pub(super) fn sound_settings(&self, cx: &Ctx) -> Div {
         let sounds = &cx.global::<Ears>().sounds;
         let mut body = panel(cx).mt_3().child(heading("Sounds"));
-        if !cfg!(target_os = "macos") {
-            return body.child(hint("Sounds are available on macOS only for now.", cx));
+        #[cfg(target_os = "linux")]
+        {
+            body = body.child(hint("Linux playback uses paplay or aplay from /usr/bin. Without either player, alerts stay visual.", cx));
         }
         let save = |change: fn(&mut Sounds)| {
             move |ui: &mut Ui, cx: &mut Ctx| {
@@ -161,13 +174,16 @@ impl Ui {
                 row()
                     .child(event.label())
                     .child(pad())
-                    .child(button(
-                        format!("sound-preview-{event:?}"),
-                        "Preview",
-                        false,
-                        cx,
-                        move |_, cx| cx.global_mut::<Ears>().play(event),
-                    ))
+                    .child(
+                        button(
+                            format!("sound-preview-{event:?}"),
+                            "Preview",
+                            false,
+                            cx,
+                            move |_, cx| cx.global_mut::<Ears>().play(event),
+                        )
+                        .accessibility_label(format!("Preview sound for {}", event.label())),
+                    )
                     .child(
                         button(
                             format!("sound-{event:?}"),

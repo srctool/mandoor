@@ -1,4 +1,4 @@
-protocol 1
+protocol 8
 Get
 Timeline
 Poll
@@ -10,6 +10,7 @@ SetSounds
 AddAccount
 RemoveAccount
 ReviewAccount
+ReviewContinuation
 Reload
 Memory
 Remember
@@ -18,6 +19,8 @@ ForgetExpired
 Forget
 Save
 Remove
+SaveDraft
+OpenDraft
 Preview
 LaunchReviewed
 Launch
@@ -29,6 +32,7 @@ Kill
 KillReason
 OfferRestart
 OfferReturn
+OfferRevision
 Return
 ReviewPlan
 Replan
@@ -51,8 +55,23 @@ AcceptChanges
 RemoveWorktree
 Release
 ExitIfIdle
+Performance
+FindEvent
+CompareRuns
+RoleHistory
+FollowUps
+SaveFollowUp
+SameFollowUp
+FinishFollowUp
+DeleteFollowUp
+DraftFollowUp
+CheckBase
+StopBaseCheck
+RaiseTokenBudget
+ApproveStart
+ApproveAttempt
 
-journal 4
+journal 9
 Project
 Remove
 Created
@@ -83,6 +102,16 @@ Verdict
 Replanned
 HandedOff
 AccountSwitched
+Continued
 Workspace
 Combined
 CombinedPlace
+AttemptApproved
+TokensReserved
+TokensReported
+BudgetRaised
+StartApproved
+Corrected
+CheckFailed
+BaseCheck
+DraftSaved

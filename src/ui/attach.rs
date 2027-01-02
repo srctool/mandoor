@@ -59,13 +59,25 @@ impl Ui {
     pub(super) fn paste(&mut self, item: &ClipboardItem, cx: &mut Ctx) -> bool {
         let found = sources(item);
         let attach = !found.is_empty();
-        if attach {
+        if attach
+            && self
+                .steering
+                .as_ref()
+                .is_some_and(|s| s.follow_up.is_some())
+        {
+            self.error = Some(
+                "Follow-ups accept project references only. Use @ to choose a text file.".into(),
+            );
+            cx.notify();
+        } else if attach {
             self.attach(found, cx);
         }
         attach
     }
     fn attach(&mut self, found: Vec<Source>, cx: &mut Ctx) {
         let paths = self.paths.clone();
+        let epoch = self.attachment_epoch;
+        self.pending_attachments += 1;
         cx.spawn(async move |this, cx| {
             let stored = cx
                 .background_spawn(async move {
@@ -83,9 +95,10 @@ impl Ui {
                 .await;
             let _ = this.update(cx, |ui, cx| {
                 // The prompt may be gone by the time a large file is copied.
-                if ui.page != Page::New {
+                if ui.attachment_epoch != epoch {
                     return;
                 }
+                ui.pending_attachments -= 1;
                 for item in stored {
                     match item {
                         Ok(item) if ui.attachments.iter().any(|a| a.sha256 == item.sha256) => {}
@@ -114,7 +127,8 @@ impl Ui {
         let mut list =
             row()
                 .flex_wrap()
-                .child(button("attach-file", "Attach file", false, cx, |_, cx| {
+                .child(button("attach-file", "Attach file", false, cx, |ui, cx| {
+                    let epoch = ui.attachment_epoch;
                     let request = cx.prompt_for_paths(PathPromptOptions {
                         files: true,
                         directories: false,
@@ -124,6 +138,7 @@ impl Ui {
                     cx.spawn(async move |this, cx| {
                         let result = request.await;
                         let _ = this.update(cx, |ui, cx| match result {
+                            _ if ui.attachment_epoch != epoch => {}
                             Ok(Ok(Some(files))) => {
                                 ui.attach(files.into_iter().map(Source::File).collect(), cx)
                             }
@@ -136,9 +151,11 @@ impl Ui {
                     })
                     .detach();
                 }));
-        if self.attachments.is_empty() {
+        if self.pending_attachments > 0 {
+            list = list.child(hint("Copying attachments…", cx));
+        } else if self.attachments.is_empty() {
             return list.child(hint(
-                "Or paste an image or copied files into the prompt",
+                "Or paste an image or copied files into the message",
                 cx,
             ));
         }

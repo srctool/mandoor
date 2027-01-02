@@ -125,8 +125,19 @@ fn unlink(text: &str, file: &str, files: &[String]) -> String {
 }
 
 impl Ui {
+    // There is only one open composer. An update or follow-up belongs
+    // to the original task, even when New Task last used another project.
+    fn mention_target(&self) -> (&'static str, Option<Id>) {
+        match &self.steering {
+            Some(open) => (
+                "steer-text",
+                self.view.state.tasks.get(&open.task).map(|t| t.project),
+            ),
+            None => ("description", Some(self.new_project)),
+        }
+    }
     pub(super) fn prompt_state(&self) -> Option<Entity<TextareaState>> {
-        match self.fields.get("description")? {
+        match self.fields.get(self.mention_target().0)? {
             Field::Multi(state) => Some(state.clone()),
             Field::Line(_) | Field::Model(_) => None,
         }
@@ -135,12 +146,12 @@ impl Ui {
         self.mentions
             .files
             .as_ref()
-            .filter(|(id, _)| *id == self.new_project)
+            .filter(|(id, _)| Some(*id) == self.mention_target().1)
             .map(|(_, files)| files.as_slice())
     }
     /// Files to send with the prompt. Err while the list is still loading.
     pub(super) fn references(&self, cx: &App) -> Result<Vec<std::path::PathBuf>> {
-        let text = self.val("description", cx);
+        let text = self.val(self.mention_target().0, cx);
         if starts(&text).next().is_none() {
             return Ok(vec![]);
         }
@@ -150,7 +161,9 @@ impl Ui {
         Ok(find(&text, files).into_iter().map(Into::into).collect())
     }
     fn load_files(&mut self, cx: &mut Ctx) {
-        let id = self.new_project;
+        let Some(id) = self.mention_target().1 else {
+            return;
+        };
         if self.project_files().is_some() || self.mentions.loading == Some(id) {
             return;
         }
@@ -207,8 +220,18 @@ impl Ui {
     /// The prompt with its file list, references and keyboard handling.
     pub(super) fn prompt_field(&mut self, window: &mut Window, cx: &mut Ctx) -> Div {
         let seed = self.prompt_seed.clone();
-        let input = self.field("description", "Prompt", &seed, true, window, cx);
-        let text = self.val("description", cx);
+        self.reference_field("Prompt", &seed, window, cx)
+    }
+    pub(super) fn reference_field(
+        &mut self,
+        label: &str,
+        seed: &str,
+        window: &mut Window,
+        cx: &mut Ctx,
+    ) -> Div {
+        let (field, _) = self.mention_target();
+        let input = self.field(field, label, seed, true, window, cx);
+        let text = self.val(field, cx);
         if starts(&text).next().is_none() {
             self.mentions.closed = None;
             return input;

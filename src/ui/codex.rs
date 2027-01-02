@@ -176,13 +176,20 @@ impl Ui {
                 card.child(hint("Checking executable and sign-in…", cx))
             }
             Preflight::Ready(_) => card,
-            Preflight::Blocked => card.child(row().child(button(
-                "verify-codex",
-                "Check sign-in again",
-                false,
-                cx,
-                Ui::verify_review,
-            ))),
+            Preflight::Blocked => card.child(
+                row()
+                    .flex_wrap()
+                    .when(self.page == Page::New, |d| {
+                        d.child(Self::provider_link(mandoor::preflight::Repair::Codex, cx))
+                    })
+                    .child(button(
+                        "verify-codex",
+                        "Check sign-in again",
+                        false,
+                        cx,
+                        Ui::verify_review,
+                    )),
+            ),
         }
     }
 }

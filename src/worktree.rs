@@ -1,6 +1,7 @@
 //! Git operations on Mandoor's own worktrees and branches. Each one first
 //! compares the record with Git, so it can run again after a crash. The user's
-//! checkout, index and current branch are never touched, and nothing is forced.
+//! checkout, index and current branch are never touched. Only a folder made for
+//! one run of a check, or one whose loss the user confirmed, is forced away.
 use crate::checkout;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,41 @@ pub struct Tree {
 pub enum Merge {
     Done(String),
     Conflict(Vec<String>),
-    /// The check rejected the merged files. Holds the end of its output.
+    /// Only in receipts of earlier builds. Holds the end of the output.
     Rejected(String),
+    /// The check rejected the merged files.
+    Failed(Box<Failure>),
+}
+/// How one check ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    /// Nothing if it did not end by itself.
+    pub code: Option<i32>,
+    pub reason: String,
+    /// The end of the output. Its own folder is written as a dot.
+    pub output: String,
+    pub cut: bool,
+}
+impl Run {
+    pub fn passed(&self) -> bool {
+        self.code == Some(0)
+    }
+    pub fn text(&self) -> String {
+        if self.output.is_empty() {
+            self.reason.clone()
+        } else {
+            format!("{}. {}", self.reason, self.output)
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    /// The merged commit. The combined branch left it again.
+    pub candidate: String,
+    pub run: Run,
+    /// Changed files that may define the check or its tests.
+    #[serde(default)]
+    pub definitions: Vec<String>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -584,9 +618,14 @@ pub fn undo(root: &Path, combined: &Tree, tip: &str) -> Result<()> {
     verify_combined(root, combined, tip)
 }
 
-/// Runs the project's own command in a combined worktree. Returns why it did
-/// not pass, with the end of its output.
-fn run_check(dir: &Path, command: &str, limit: Duration, stop: &Path) -> Result<Option<String>> {
+/// Runs the project's own command in one of Mandoor's worktrees.
+fn run_check(
+    dir: &Path,
+    command: &str,
+    limit: Duration,
+    stop: &Path,
+    stopped: &str,
+) -> Result<Run> {
     use crate::codex::process::Owned;
     use std::{
         io::{Read, Seek, SeekFrom},
@@ -626,25 +665,27 @@ fn run_check(dir: &Path, command: &str, limit: Duration, stop: &Path) -> Result<
     }
     let mut child = Owned::spawn(&mut cmd).context("Cannot start the check")?;
     let deadline = Instant::now() + limit;
-    let reason = loop {
+    let (code, reason) = loop {
         if let Some(status) = child.try_wait()? {
-            if status.success() {
-                return Ok(None);
-            }
             break match status.code() {
-                Some(code) => format!("The check failed with exit code {code}"),
-                None => "The check was stopped".into(),
+                Some(0) => (Some(0), "The check passed".into()),
+                Some(code) => (
+                    Some(code),
+                    format!("The check failed with exit code {code}"),
+                ),
+                None => (None, "The check was stopped".into()),
             };
         }
         if stop.exists() {
             child.stop()?;
-            break "You killed this work during the check".into();
+            break (None, stopped.into());
         }
         if Instant::now() >= deadline {
             child.stop()?;
-            break format!(
-                "The check did not finish in {} minutes",
-                limit.as_secs().div_ceil(60)
+            let minutes = limit.as_secs().div_ceil(60);
+            break (
+                None,
+                format!("The check did not finish in {minutes} minutes"),
             );
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -653,20 +694,71 @@ fn run_check(dir: &Path, command: &str, limit: Duration, stop: &Path) -> Result<
     output.seek(SeekFrom::Start(length.saturating_sub(800)))?;
     let mut tail = vec![];
     output.take(800).read_to_end(&mut tail)?;
-    let tail = String::from_utf8_lossy(&tail);
-    let tail = tail.trim();
-    Ok(Some(if tail.is_empty() {
-        reason
-    } else {
-        format!("{reason}. {tail}")
-    }))
+    let mut text = String::from_utf8_lossy(&tail).into_owned();
+    let cut = length > 800;
+    if cut && let Some(end) = text.find('\n') {
+        // Its first line is rarely whole.
+        text.drain(..=end);
+    }
+    // Two folders must not make two equal results look different.
+    for folder in [dir.canonicalize().unwrap_or_default(), dir.to_owned()] {
+        if let Some(folder) = folder.to_str().filter(|f| !f.is_empty()) {
+            text = text.replace(folder, ".");
+        }
+    }
+    Ok(Run {
+        code,
+        reason,
+        output: text.trim().into(),
+        cut,
+    })
+}
+/// Files that may decide what a check runs.
+fn defines_check(path: &str) -> bool {
+    let path = path.to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    path.contains("test")
+        || path.contains("spec")
+        || ["package.json", "makefile", "justfile"].contains(&name)
+}
+/// Runs a check on `base` in a worktree that exists only for this run.
+pub fn check_base(
+    root: &Path,
+    tree: &Tree,
+    base: &str,
+    command: &str,
+    limit: Duration,
+    stop: &Path,
+) -> Result<Run> {
+    create(root, tree, base)?;
+    let run = run_check(&tree.path, command, limit, stop, "You stopped this check");
+    let clean = || -> Result<()> {
+        ensure!(
+            git(&tree.path, &["rev-parse", "HEAD"])? == base,
+            "The check added commits"
+        );
+        // Everything else in it came from the check itself.
+        let path = crate::platform::command_path(&tree.path)?;
+        git(root, &["worktree", "remove", "--force", path])?;
+        let name = format!("refs/heads/{}", tree.branch);
+        git(root, &["update-ref", "-d", &name, base]).map(|_| ())
+    };
+    let cleaned = clean();
+    let mut run = run?;
+    if let Err(err) = cleaned {
+        run.reason.push_str(&format!(
+            ". Its folder {} is kept. {err:#}",
+            tree.path.display()
+        ));
+    }
+    Ok(run)
 }
 /// Checks a merge before it is recorded. A merge that does not pass is undone
 /// in Mandoor's own worktree. Its item keeps its branch.
 pub fn check(
     root: &Path,
     combined: &Tree,
-    tip: &str,
+    (base, tip): (&str, &str),
     merged: String,
     command: &str,
     limit: Duration,
@@ -675,10 +767,12 @@ pub fn check(
     if merged == tip {
         return Ok(Merge::Done(merged));
     }
-    let Some(reason) = run_check(&combined.path, command, limit, stop)? else {
+    let stopped = "You killed this work during the check";
+    let run = run_check(&combined.path, command, limit, stop, stopped)?;
+    if run.passed() {
         verify_checked(root, combined, &merged)?;
         return Ok(Merge::Done(merged));
-    };
+    }
     ensure!(
         git(&combined.path, &["rev-parse", "HEAD"])? == merged,
         "Branch {} changed during the check",
@@ -686,8 +780,15 @@ pub fn check(
     );
     // Unlike --hard, this refuses to discard changed files.
     git(&combined.path, &["reset", "--quiet", "--keep", tip])
-        .with_context(|| format!("{reason}. Cannot return to the last good revision"))?;
-    Ok(Merge::Rejected(reason))
+        .with_context(|| format!("{}. Cannot return to the last good revision", run.text()))?;
+    let quiet = ["-c", "core.quotePath=false", "diff", "--name-only"];
+    let changed = git(root, &[&quiet[..], &[base, &merged]].concat())?;
+    let found = changed.lines().filter(|path| defines_check(path)).take(5);
+    Ok(Merge::Failed(Box::new(Failure {
+        definitions: found.map(Into::into).collect(),
+        candidate: merged,
+        run,
+    })))
 }
 
 fn size(path: &Path) -> u64 {
@@ -743,4 +844,73 @@ pub fn remove(root: &Path, tree: &Tree, base: &str, tip: &str, branch: bool) -> 
         )?;
     }
     Ok(())
+}
+
+/// Two unordered mock writers. Paths are declared scopes, never an
+/// inference about which files a command will actually touch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedWrite {
+    pub first: usize,
+    pub second: usize,
+    pub targets: Vec<String>,
+}
+
+impl crate::engine::Draft {
+    pub fn shared_writes(&self) -> Vec<SharedWrite> {
+        use crate::engine::upstream;
+        if self.work.iter().filter(|j| j.scenario.edits()).count() < 2 || self.levels().is_err() {
+            return vec![];
+        }
+        let order = self
+            .work
+            .iter()
+            .map(|j| j.after.clone())
+            .collect::<Vec<_>>();
+        let ancestors = (0..self.work.len())
+            .map(|i| upstream(&order, i))
+            .collect::<Vec<_>>();
+        let mut pairs = vec![];
+        for (first, a) in self
+            .work
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.scenario.edits())
+        {
+            for (second, b) in self
+                .work
+                .iter()
+                .enumerate()
+                .skip(first + 1)
+                .filter(|(_, j)| j.scenario.edits())
+            {
+                if ancestors[first].contains(&second)
+                    || ancestors[second].contains(&first)
+                    || !overlap(&a.scope, &b.scope)
+                {
+                    continue;
+                }
+                let targets = if a.scope.is_empty() && b.scope.is_empty() {
+                    vec!["whole project".into()]
+                } else {
+                    let shared = |path: &String, scope: &[String]| {
+                        scope.is_empty() || scope.iter().any(|entry| inside(entry, path))
+                    };
+                    a.scope
+                        .iter()
+                        .filter(|path| shared(path, &b.scope))
+                        .chain(b.scope.iter().filter(|path| shared(path, &a.scope)))
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                };
+                pairs.push(SharedWrite {
+                    first,
+                    second,
+                    targets,
+                });
+            }
+        }
+        pairs
+    }
 }

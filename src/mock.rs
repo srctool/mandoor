@@ -7,6 +7,18 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
+/// The network entry stays open to show how a missing statement looks.
+fn simulated_effects() -> crate::disclosure::Effects {
+    crate::disclosure::Effects {
+        purpose: Some("Show how an approval works".into()),
+        target: Some("A simulated file".into()),
+        expected: Some("The simulation continues. No file changes.".into()),
+        undo: Some("Nothing to undo".into()),
+        deletes: Some(false),
+        network: None,
+        private_data: Some(false),
+    }
+}
 impl Engine {
     fn complete_mock(&mut self, id: Id, now: u64) -> Result<()> {
         let w = self.state.worker(id)?;
@@ -133,9 +145,12 @@ impl Engine {
         self.record(now, Change::Progress(id, p))
     }
     pub fn tick(&mut self, now: u64) -> Result<()> {
+        self.tick_in(now, None)
+    }
+    pub(crate) fn tick_in(&mut self, now: u64, paths: Option<&crate::paths::Paths>) -> Result<()> {
         use Status::*;
         self.expire_mock_requests(now)?;
-        self.deliver_updates(now)?;
+        self.deliver_updates(now, paths)?;
         let ready: Vec<_> = self
             .state
             .workers
@@ -254,6 +269,7 @@ impl Engine {
                     }
                 };
                 let request = kind.map(|kind| Request {
+                    effects: (kind == Kind::Approval).then(simulated_effects),
                     id: self.state.revision + 1,
                     kind,
                     message: message.into(),

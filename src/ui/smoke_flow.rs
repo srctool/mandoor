@@ -1,5 +1,65 @@
 //! Only for the isolated IPC test fixture in a debug build.
 use super::*;
+use mandoor::autonomy::Level;
+
+/// Only the keyboard fixture uses these synthetic notices. No journal or
+/// provider failure is needed to exercise the two real UI components.
+#[cfg(target_os = "macos")]
+pub(super) struct PreviewNotices;
+#[cfg(target_os = "macos")]
+impl Global for PreviewNotices {}
+
+#[cfg(target_os = "macos")]
+async fn notices(handle: AnyWindowHandle, cx: &mut AsyncApp) {
+    let original = handle
+        .update(cx, |_, w, cx| {
+            timeline::smoke::activate_accessibility();
+            cx.set_global(PreviewNotices);
+            let original = w.viewport_size();
+            w.resize(size(px(870.), px(560.)));
+            original
+        })
+        .unwrap();
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        handle
+            .update(cx, |_, w, cx| Theme::change(mode, Some(w), cx))
+            .unwrap();
+        smoke_pause(250, cx).await;
+        handle
+            .update(cx, |_, w, cx| {
+                assert_eq!(cx.theme().mode, mode);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+                let nodes = tree["nodes"].as_object().unwrap();
+                for (role, text) in [
+                    ("Alert", "Mandoor cannot save"),
+                    ("Note", "Worker #317 did not receive updates sent to #156"),
+                ] {
+                    assert!(
+                        nodes.values().any(|n| n["aria"]["role"] == role
+                            && n["aria"]["label"]
+                                .as_str()
+                                .is_some_and(|s| s.contains(text))),
+                        "Missing {role}"
+                    );
+                }
+                println!(
+                    "Confirmed both notices at {:?} in {mode:?}",
+                    w.viewport_size()
+                );
+            })
+            .unwrap();
+    }
+    handle
+        .update(cx, |_, w, cx| {
+            cx.remove_global::<PreviewNotices>();
+            sync_system_theme(w, cx);
+            w.resize(original);
+            w.refresh();
+        })
+        .unwrap();
+    smoke_pause(250, cx).await;
+}
 
 struct FocusTarget {
     id: String,
@@ -41,6 +101,24 @@ async fn focus_button(handle: AnyWindowHandle, entity: &Entity<Ui>, id: String, 
     smoke_pause(110, cx).await;
     handle.update(cx, |_, w, cx| focus.focus(w, cx)).unwrap();
     smoke_pause(110, cx).await;
+}
+
+async fn capture_window(handle: AnyWindowHandle, cx: &mut AsyncApp, flag: &str, label: &str) {
+    if std::env::var_os(flag).is_some() {
+        handle
+            .update(cx, |_, w, cx| {
+                cx.activate(true);
+                w.activate_window();
+                w.refresh();
+            })
+            .unwrap();
+        settle(cx).await;
+        println!("{label} ready for window {}", std::process::id());
+        for _ in 0..45 {
+            handle.update(cx, |_, w, _| w.refresh()).unwrap();
+            smoke_pause(120, cx).await;
+        }
+    }
 }
 
 /// Two release candidates for one mock project. Reviewing either candidate
@@ -86,6 +164,34 @@ pub(super) async fn releases(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &
     );
     key(handle, "enter", cx).await;
     let first = entity.read_with(cx, |ui, _| inspect(ui, 0));
+    activate_button(handle, entity, "show-summary".into(), cx).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.summary_open);
+        assert_eq!(first, inspect(ui, 0));
+    });
+    activate_button(handle, entity, "compare-commits".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.diff.as_ref().is_some_and(|diff| diff.result.is_some())
+    })
+    .await;
+    entity.read_with(cx, |ui, _| {
+        let diff = ui
+            .diff
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(!diff.files.is_empty() && diff.files.keys().all(Option::is_some));
+        assert!(diff.patch.as_ref().unwrap().contains("mandoor-simulation"));
+        assert_eq!(first, inspect(ui, 0));
+    });
+    capture_window(handle, cx, "MANDOOR_SMOKE_SUMMARY_HOLD", "Session summary").await;
+    activate_button(handle, entity, "compare-commits".into(), cx).await;
+    activate_button(handle, entity, "show-summary".into(), cx).await;
+    entity.read_with(cx, |ui, _| assert!(!ui.summary_open));
     let queue = Page::Tasks(Some(Status::WaitingApproval));
     activate_button(handle, entity, format!("nav-{queue:?}"), cx).await;
     assert!(entity.read_with(cx, |ui, _| ui.page == queue
@@ -166,6 +272,31 @@ pub(super) async fn releases(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &
 async fn settle(cx: &mut AsyncApp) {
     smoke_pause(90, cx).await;
 }
+/// A busy computer may need more than one pause to mount the field.
+async fn focused(handle: AnyWindowHandle, entity: &Entity<Ui>, field: &str, cx: &mut AsyncApp) {
+    for _ in 0..40 {
+        settle(cx).await;
+        let found = handle.update(cx, |_, window, cx| {
+            match entity.read(cx).fields.get(field) {
+                Some(Field::Line(input)) => input.read(cx).focus_handle(cx).is_focused(window),
+                _ => false,
+            }
+        });
+        if found.unwrap() {
+            return;
+        }
+    }
+    panic!("The focus did not reach {field}");
+}
+async fn wait_hidden(handle: AnyWindowHandle, hidden: bool, cx: &mut AsyncApp) {
+    for _ in 0..40 {
+        settle(cx).await;
+        if handle.update(cx, |_, w, _| w.is_visible()).unwrap() != hidden {
+            return;
+        }
+    }
+    panic!("The window did not change its visibility");
+}
 pub(super) async fn key(handle: AnyWindowHandle, key: &'static str, cx: &mut AsyncApp) {
     handle
         .update(cx, |_, w, cx| {
@@ -195,12 +326,16 @@ async fn wait(entity: &Entity<Ui>, cx: &mut AsyncApp, ready: impl Fn(&Ui) -> boo
     });
     entity.read_with(cx, |ui, _| {
         panic!(
-            "Timeout with window visible {visible:?} at {:?} mode {:?}, online {}, pending {}, fields {:?}, statuses {:?}",
+            "Timeout with window visible {visible:?} at {:?} mode {:?}, online {}, pending {}, fields {:?}, failed checks {:?}, statuses {:?}",
             ui.page,
             ui.run_mode,
             ui.connected,
             ui.pending,
             ui.fields.keys(),
+            (ui.checks.iter())
+                .filter(|c| c.outcome == Outcome::Failed)
+                .map(|c| &c.reason)
+                .collect::<Vec<_>>(),
             ui.view
                 .state
                 .workers
@@ -644,6 +779,11 @@ async fn steering(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, cx:
     // The text names the other worker, so the suggestion selects that one.
     let text = format!("The parser exists, #{first}").leak();
     write(handle, entity, "steer-text", text, cx).await;
+    // This screen must not look up the last New Task project.
+    entity.update(cx, |ui, _| ui.new_project = Id::MAX);
+    pick_writer(handle, entity, cx).await;
+    paste_picture(entity, cx).await;
+    write(handle, entity, "steer-files", "workers/writer.md", cx).await;
     settle(cx).await;
     activate_button(handle, entity, "steer-suggest".into(), cx).await;
     settle(cx).await;
@@ -653,7 +793,13 @@ async fn steering(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, cx:
     activate_button(handle, entity, "steer-send".into(), cx).await;
     wait(entity, cx, move |ui| received(ui, 0)).await;
     entity.read_with(cx, |ui, _| {
-        let sent = &ui.view.state.tasks[&task].updates[0].deliveries;
+        let update = &ui.view.state.tasks[&task].updates[0];
+        assert!(update.message.contains("@workers/writer.md"));
+        assert_eq!(update.message.matches("Existing parser example").count(), 1);
+        assert_eq!(update.attachments.len(), 1);
+        assert_eq!(update.attachments[0].name, "Pasted image.png");
+        assert!(ui.attachments.is_empty());
+        let sent = &update.deliveries;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].to.worker, first);
     });
@@ -685,6 +831,7 @@ async fn steering(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, cx:
     entity.read_with(cx, |ui, _| {
         let updates = &ui.view.state.tasks[&task].updates;
         assert_eq!(updates.len(), 2);
+        assert!(updates[1].attachments.is_empty());
         assert!(updates[1].correction && updates[1].message.contains("Write a small parser"));
         assert_eq!(updates[1].deliveries[0].to.worker, second);
     });
@@ -736,6 +883,7 @@ async fn correction(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, c
                 work(Scenario::Fail, vec![0]),
             ],
             criteria: vec![Criterion {
+                output: None,
                 text: "Every order is in the file".into(),
                 check: "Compare 25 order IDs".into(),
                 owner: Some(0),
@@ -757,6 +905,17 @@ async fn correction(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, c
     });
     let at = move |ui: &Ui| ui.view.state.progress(&ui.view.state.tasks[&task], 0);
     wait(entity, cx, move |ui| at(ui) == Progress::Rejected).await;
+    settle(cx).await;
+    capture_window(
+        handle,
+        cx,
+        "MANDOOR_SMOKE_FINDINGS_HOLD",
+        "Result that needs you",
+    )
+    .await;
+    activate_button(handle, entity, "now-0".into(), cx).await;
+    settle(cx).await;
+    assert!(entity.read_with(cx, |ui, _| ui.page == Page::Task(task)));
     write(handle, entity, "return-text-0", "Read every page", cx).await;
     settle(cx).await;
     activate_button(handle, entity, "offer-return-0".into(), cx).await;
@@ -772,6 +931,13 @@ async fn correction(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, c
     .await;
     println!("Verified a rejected result that returns to its owner");
     replanning(handle, entity, project, cx).await;
+    tokens(handle, entity, project, cx).await;
+    assisted(handle, entity, project, cx).await;
+    killed_after_approval(handle, entity, project, cx).await;
+    let worker = compared(handle, entity, project, cx).await;
+    kept_for_later(handle, entity, worker, cx).await;
+    searched(handle, entity, worker, cx).await;
+    runs_compared(handle, entity, worker, cx).await;
 }
 
 /// The user changes waiting work while another worker keeps running.
@@ -874,13 +1040,20 @@ async fn replanning(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, c
         ui.go(Page::Settings);
         cx.notify();
     });
-    if cfg!(target_os = "macos") {
+    {
         settle(cx).await;
-        activate_button(handle, entity, "sound-preview-Finished".into(), cx).await;
-        cx.update(|cx| {
-            let heard = cx.global::<super::sounds::Ears>().heard;
-            assert_eq!(heard, Some(mandoor::sounds::Event::Finished));
-        });
+        for event in mandoor::sounds::Event::ALL {
+            activate_button(handle, entity, format!("sound-preview-{event:?}"), cx).await;
+            cx.update(|cx| {
+                let heard = cx.global_mut::<super::sounds::Ears>().heard.take();
+                assert_eq!(heard, Some(event));
+            });
+        }
+        for (op, expected) in [("quieter", 40), ("louder", 60)] {
+            activate_button(handle, entity, format!("sounds-{op}"), cx).await;
+            wait(entity, cx, move |ui| ui.view.sounds.volume == expected).await;
+            settle(cx).await;
+        }
         for muted in [true, false] {
             activate_button(handle, entity, "sounds-on".into(), cx).await;
             wait(entity, cx, move |ui| ui.view.sounds.muted == muted).await;
@@ -892,8 +1065,526 @@ async fn replanning(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, c
     }
 }
 
-// Reference a project file from the prompt with the keyboard alone.
-async fn reference(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
+/// Launch work that the project check always rejects. The editor is not part
+/// of this step, so the runtime gets the review.
+async fn break_check(
+    entity: &Entity<Ui>,
+    project: Id,
+    autonomy: Option<Level>,
+    cx: &mut AsyncApp,
+) -> Id {
+    let paths = entity.read_with(cx, |ui, _| ui.paths.clone());
+    let started = cx.background_executor().spawn(async move {
+        let send = |action| mandoor::runtime::send(&paths, &action).unwrap();
+        let review = send(Cmd::Preview(Draft {
+            project,
+            description: "Break the check of the project".into(),
+            work: vec![Work {
+                scenario: Scenario::Edit,
+                assignment: Assignment {
+                    role: "demo".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            attempt_limit: autonomy.map(|_| 8),
+            autonomy,
+            ..Default::default()
+        }));
+        let launched = send(Cmd::LaunchReviewed(review.review_id.unwrap()));
+        launched.saved.unwrap()
+    });
+    started.await
+}
+/// Level 4 repeats failed work once and then asks.
+async fn corrected(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, cx: &mut AsyncApp) {
+    let task = break_check(entity, project, Some(Level::Autonomous), cx).await;
+    let held = move |ui: &Ui| {
+        let state = &ui.view.state;
+        let mut all = state.tasks.get(&task)?.workers.iter();
+        all.find(|id| state.repeated_failure(&state.workers[id]).is_some())
+            .copied()
+    };
+    wait(entity, cx, move |ui| held(ui).is_some()).await;
+    let first = entity.read_with(cx, |ui, _| held(ui)).unwrap();
+    assert_eq!(first, task * 100 + 2);
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Tasks(Some(Status::WaitingInput)));
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, format!("failures-review-{task}"), cx).await;
+    wait(entity, cx, move |ui| ui.page == Page::Task(task)).await;
+    settle(cx).await;
+    capture_window(
+        handle,
+        cx,
+        "MANDOOR_SMOKE_FINDINGS_HOLD",
+        "Repeated failure",
+    )
+    .await;
+    activate_button(handle, entity, format!("resume-repeated-{first}"), cx).await;
+    wait(entity, cx, move |ui| held(ui) == Some(first + 1)).await;
+    settle(cx).await;
+    activate_button(handle, entity, format!("cancel-repeated-{}", first + 1), cx).await;
+    wait(entity, cx, move |ui| {
+        ui.view.state.workers[&(first + 1)].status() == Status::Cancelled
+    })
+    .await;
+    println!("Verified a repeated failure that waits for the keyboard");
+}
+/// The user asks whether the base already fails a check.
+async fn compared(
+    handle: AnyWindowHandle,
+    entity: &Entity<Ui>,
+    project: Id,
+    cx: &mut AsyncApp,
+) -> Id {
+    use mandoor::base_check::Verdict;
+    let old = entity.read_with(cx, |ui, _| ui.view.state.projects[&project].clone());
+    let command = if cfg!(windows) {
+        "if exist mandoor-simulation\\demo.md exit 1"
+    } else {
+        "test ! -e mandoor-simulation/demo.md"
+    };
+    entity.update(cx, |ui, cx| {
+        ui.send(Cmd::Save(Project {
+            check: Some(command.into()),
+            autonomy: Some(Level::Autonomous),
+            ..old.clone()
+        }));
+        cx.notify();
+    });
+    wait(entity, cx, move |ui| {
+        ui.view.state.projects[&project].check.is_some()
+    })
+    .await;
+    let task = break_check(entity, project, None, cx).await;
+    let worker = task * 100;
+    wait(entity, cx, move |ui| {
+        let found = ui.view.state.workers.get(&worker);
+        found.is_some_and(|w| w.failed_check.is_some())
+    })
+    .await;
+    entity.update(cx, |ui, cx| {
+        assert_eq!(
+            ui.view.state.base_verdict(&ui.view.state.workers[&worker]),
+            None
+        );
+        ui.go(Page::Task(task));
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, format!("check-base-{worker}"), cx).await;
+    wait(entity, cx, move |ui| {
+        let state = &ui.view.state;
+        state.base_verdict(&state.workers[&worker]) == Some(Verdict::OnlyCandidate)
+    })
+    .await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Base comparison").await;
+    corrected(handle, entity, project, cx).await;
+    entity.update(cx, |ui, cx| {
+        let combined = ui.view.state.tasks[&task].combined.as_ref().unwrap();
+        assert_eq!(combined.base_check.runs.len(), 1);
+        ui.send(Cmd::Save(old));
+        cx.notify();
+    });
+    wait(entity, cx, move |ui| {
+        ui.view.state.projects[&project].check.is_none()
+    })
+    .await;
+    println!("Verified a failed check against the base with the keyboard");
+    worker
+}
+
+/// The ID of an attempt leads to its task and card.
+async fn searched(handle: AnyWindowHandle, entity: &Entity<Ui>, worker: Id, cx: &mut AsyncApp) {
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Tasks(None));
+        cx.notify();
+    });
+    settle(cx).await;
+    let query = format!("#{worker}").leak();
+    write(handle, entity, "task-search", query, cx).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Task search").await;
+    activate_button(handle, entity, format!("found-{worker}"), cx).await;
+    entity.read_with(cx, |ui, _| {
+        let task = ui.view.state.workers[&worker].task;
+        assert!(ui.page == Page::Task(task) && ui.selected_worker == Some(worker));
+    });
+    println!("Verified a search for one attempt with the keyboard");
+}
+
+/// Two ended runs with different briefs show what differs and no differences.
+async fn runs_compared(
+    handle: AnyWindowHandle,
+    entity: &Entity<Ui>,
+    worker: Id,
+    cx: &mut AsyncApp,
+) {
+    let (task, other) = entity.read_with(cx, |ui, _| {
+        let state = &ui.view.state;
+        let task = &state.tasks[&state.workers[&worker].task];
+        (task.id, state.comparable(task).last().unwrap().id)
+    });
+    settle(cx).await;
+    activate_button(handle, entity, "compare-runs".into(), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, format!("compare-with-{other}"), cx).await;
+    wait(entity, cx, |ui| ui.runs.is_some()).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Compared runs").await;
+    entity.read_with(cx, |ui, _| {
+        let runs = ui.runs.as_ref().unwrap();
+        assert!(ui.page == Page::Compare(task) && (runs.left, runs.right) == (task, other));
+        assert!(!runs.mismatches.is_empty());
+        assert!(runs.measures.iter().all(|m| m.difference.is_none()));
+        assert!((runs.evidence.iter()).all(|e| [task, other].contains(&e.task)));
+    });
+    activate_button(handle, entity, "compare-open".into(), cx).await;
+    entity.read_with(cx, |ui, _| assert!(ui.page == Page::Task(other)));
+    println!("Verified a comparison of two runs with the keyboard");
+
+    // The first event of the older task, far from the end of its timeline.
+    wait(entity, cx, move |ui| ui.timeline.first(task).is_none()).await;
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Task(task));
+        cx.notify();
+    });
+    wait(entity, cx, move |ui| ui.timeline.first(task).is_some()).await;
+    let event = entity.read_with(cx, |ui, _| ui.timeline.first(task).unwrap());
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Tasks(None));
+        cx.notify();
+    });
+    settle(cx).await;
+    write(
+        handle,
+        entity,
+        "task-search",
+        format!("#{event}").leak(),
+        cx,
+    )
+    .await;
+    settle(cx).await;
+    activate_button(handle, entity, "find-event".into(), cx).await;
+    wait(entity, cx, move |ui| {
+        ui.page == Page::Task(task) && ui.timeline.opened(0)
+    })
+    .await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "One event").await;
+    handle
+        .update(cx, |_, w, cx| {
+            entity.read_with(cx, |ui, _| {
+                assert!(
+                    ui.task_scroll.offset().y < px(0.),
+                    "The page did not scroll"
+                );
+                assert!(ui.timeline.focused(0, w), "The event has no focus");
+            })
+        })
+        .unwrap();
+    println!("Verified one event by its ID with the keyboard");
+
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Workers);
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, "open-performance".into(), cx).await;
+    let attempt = move |ui: &Ui| ui.performance.latest();
+    wait(entity, cx, move |ui| attempt(ui).is_some()).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Performance").await;
+    let latest = entity.read_with(cx, |ui, _| attempt(ui).unwrap());
+    activate_button(handle, entity, format!("measured-{latest}"), cx).await;
+    entity.read_with(cx, |ui, _| assert_eq!(ui.selected_worker, Some(latest)));
+    println!("Verified the worker performance page with the keyboard");
+
+    // The offered note of the failed task stays a draft until it is saved.
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Task(task));
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, "draft-note".into(), cx).await;
+    wait(entity, cx, |ui| !ui.pending && ui.command.is_none()).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Draft note").await;
+    let notes = entity.read_with(cx, |ui, cx| {
+        assert!(matches!(ui.page, Page::Memory(_)));
+        assert!(ui.val("note", cx).contains("Ended before it was finished"));
+        ui.memory.list.len()
+    });
+    activate_button(handle, entity, "save-note".into(), cx).await;
+    wait(entity, cx, move |ui| ui.memory.list.len() == notes + 1).await;
+    entity.read_with(cx, |ui, _| {
+        let saved = ui.memory.list.iter().find(|n| n.entry.task == Some(task));
+        assert!(saved.unwrap().entry.revision.is_some());
+    });
+    println!("Verified a drafted note with its commit and the keyboard");
+}
+
+/// A finding becomes one draft, however often the user asks for it.
+async fn kept_for_later(
+    handle: AnyWindowHandle,
+    entity: &Entity<Ui>,
+    worker: Id,
+    cx: &mut AsyncApp,
+) {
+    let (project, tasks) = entity.update(cx, |ui, cx| {
+        let w = &ui.view.state.workers[&worker];
+        let found = (w.project, ui.view.state.tasks.len());
+        ui.go(Page::Task(w.task));
+        cx.notify();
+        found
+    });
+    settle(cx).await;
+    activate_button(handle, entity, format!("later-from-{worker}"), cx).await;
+    write(handle, entity, "later", "The check prints no reason", cx).await;
+    write(handle, entity, "later-check", "Read its output", cx).await;
+    activate_button(handle, entity, "save-later".into(), cx).await;
+    wait(entity, cx, |ui| !ui.pending).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Follow-ups").await;
+    activate_button(handle, entity, "later-draft-1".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.page == Page::New && ui.versions.version.is_some()
+    })
+    .await;
+    settle(cx).await;
+    let version = entity.read_with(cx, |ui, cx| {
+        let draft = ui.task_draft(cx).unwrap();
+        assert!(draft.description.starts_with("The check prints no reason"));
+        assert!(
+            draft
+                .description
+                .contains(&format!("worker #{worker}, commit "))
+        );
+        assert_eq!(draft.criteria[0].check, "Read its output");
+        ui.versions.version
+    });
+    // The editor now holds work, so the same draft is offered, not loaded.
+    entity.update(cx, |ui, cx| {
+        ui.open_follow_ups(project, None);
+        cx.notify();
+    });
+    wait(entity, cx, |ui| !ui.pending).await;
+    settle(cx).await;
+    activate_button(handle, entity, "later-draft-1".into(), cx).await;
+    wait(entity, cx, |ui| ui.page == Page::New).await;
+    entity.read_with(cx, |ui, _| {
+        let notice = ui.notice.clone().unwrap();
+        assert!(
+            notice.contains(&format!("draft #{}", version.unwrap())),
+            "{notice}"
+        );
+        assert_eq!(ui.view.state.drafts.len(), 1);
+        assert_eq!(ui.view.state.tasks.len(), tasks, "Nothing started");
+    });
+    println!("Verified a follow-up and its one draft with the keyboard");
+}
+
+/// The second worker starts only after the user raises the shared budget.
+async fn tokens(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, cx: &mut AsyncApp) {
+    let assignment = Assignment {
+        role: "demo".into(),
+        ..Default::default()
+    };
+    let description = "Count what every order needs";
+    let need = entity.read_with(cx, |ui, _| {
+        let coordinator = ui.view.coordinator.as_ref().unwrap();
+        let config = ui.view.state.projects[&project].resolve(coordinator, &assignment);
+        let bytes = config.unwrap().context.len() + description.len();
+        mandoor::budget::need(MOCK, bytes).unwrap()
+    });
+    let budget = need * 3 / 2;
+    entity.update(cx, |ui, cx| {
+        let work = Work {
+            scenario: Scenario::Pause,
+            assignment,
+            ..Default::default()
+        };
+        ui.send(Cmd::Launch(Draft {
+            project,
+            description: description.into(),
+            work: vec![work.clone(), work],
+            token_budget: Some(budget),
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    let find = move |ui: &Ui| {
+        let task = ui.view.state.tasks.values().last().unwrap();
+        (task.description == description).then(|| (task.id, task.workers.clone()))
+    };
+    wait(entity, cx, move |ui| {
+        find(ui).is_some_and(|(_, w)| ui.view.state.workers[&w[0]].status() == Status::Running)
+    })
+    .await;
+    let (task, workers) = entity.read_with(cx, |ui, _| find(ui)).unwrap();
+    let (first, second) = (workers[0], workers[1]);
+    entity.update(cx, |ui, cx| {
+        let state = &ui.view.state;
+        assert_eq!(state.workers[&second].status(), Status::Queued);
+        assert_eq!(state.awaiting_tokens(&state.tasks[&task]), None);
+        let session = state.workers[&first].session;
+        ui.go(Page::Task(task));
+        ui.send(Cmd::CancelWorker {
+            worker: first,
+            session,
+        });
+        cx.notify();
+    });
+    // The stopped worker never reported, so its tokens stay reserved.
+    wait(entity, cx, move |ui| {
+        let state = &ui.view.state;
+        state.awaiting_tokens(&state.tasks[&task]) == Some(need * 2)
+    })
+    .await;
+    settle(cx).await;
+    activate_button(handle, entity, format!("raise-tokens-{task}"), cx).await;
+    wait(entity, cx, move |ui| {
+        ui.view.state.workers[&second].status() == Status::Running
+    })
+    .await;
+    entity.update(cx, |ui, cx| {
+        assert_eq!(ui.view.state.tasks[&task].token_budget, Some(need * 2));
+        ui.send(Cmd::Cancel(task));
+        cx.notify();
+    });
+    wait(entity, cx, move |ui| {
+        ui.view.state.workers[&second].status() == Status::Cancelled
+    })
+    .await;
+    println!("Verified a raised token budget with the keyboard");
+}
+
+/// The kill panel names what the user already allowed.
+async fn killed_after_approval(
+    handle: AnyWindowHandle,
+    entity: &Entity<Ui>,
+    project: Id,
+    cx: &mut AsyncApp,
+) {
+    let description = "Publish a note and keep going";
+    entity.update(cx, |ui, cx| {
+        let work = [Scenario::Approval, Scenario::Pause].map(|scenario| Work {
+            scenario,
+            assignment: Assignment {
+                role: "demo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        ui.send(Cmd::Launch(Draft {
+            project,
+            description: description.into(),
+            work: work.into(),
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    let find = move |ui: &Ui| {
+        let task = ui.view.state.tasks.values().last().unwrap();
+        let w = &ui.view.state.workers[&task.workers[0]];
+        let request = w.progress.request.as_ref()?.id;
+        (task.description == description).then_some((task.id, w.id, request))
+    };
+    wait(entity, cx, move |ui| find(ui).is_some()).await;
+    let (task, worker, request) = entity.read_with(cx, |ui, _| find(ui)).unwrap();
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Task(task));
+        cx.notify();
+    });
+    settle(cx).await;
+    capture_window(
+        handle,
+        cx,
+        "MANDOOR_SMOKE_FINDINGS_HOLD",
+        "Approval statements",
+    )
+    .await;
+    activate_button(handle, entity, format!("approve{request}"), cx).await;
+    wait(entity, cx, move |ui| {
+        let approved = ui.timeline.approved(task);
+        approved.is_some_and(|found| found.len() == 1 && found[0].0 == worker)
+    })
+    .await;
+    settle(cx).await;
+    activate_button(handle, entity, "which-action".into(), cx).await;
+    settle(cx).await;
+    assert!(entity.read_with(cx, |ui, _| ui.intents == Some(task)));
+    capture_window(
+        handle,
+        cx,
+        "MANDOOR_SMOKE_FINDINGS_HOLD",
+        "Actions by intent",
+    )
+    .await;
+    activate_button(handle, entity, "which-action".into(), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, format!("kill-task-{task}"), cx).await;
+    settle(cx).await;
+    capture_window(
+        handle,
+        cx,
+        "MANDOOR_SMOKE_FINDINGS_HOLD",
+        "Kill after approval",
+    )
+    .await;
+    activate_button(handle, entity, "kill-now".into(), cx).await;
+    wait(entity, cx, move |ui| {
+        ui.view.state.workers[&(worker + 1)].kill_label() == Some("Killed")
+    })
+    .await;
+    println!("Verified a kill that names an approved action with the keyboard");
+}
+
+/// An assisted task starts nothing until the user approves the item.
+async fn assisted(handle: AnyWindowHandle, entity: &Entity<Ui>, project: Id, cx: &mut AsyncApp) {
+    let description = "Ask before each start";
+    entity.update(cx, |ui, cx| {
+        ui.send(Cmd::Launch(Draft {
+            project,
+            description: description.into(),
+            work: vec![Work {
+                assignment: Assignment {
+                    role: "demo".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            autonomy: Some(Level::Assisted),
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    let find = move |ui: &Ui| {
+        let task = ui.view.state.tasks.values().last().unwrap();
+        let asks = ui.view.state.waiting_starts(task).next().map(|w| w.id);
+        (task.description == description).then_some((task.id, asks?))
+    };
+    wait(entity, cx, move |ui| find(ui).is_some()).await;
+    let (task, worker) = entity.read_with(cx, |ui, _| find(ui)).unwrap();
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Tasks(Some(Status::WaitingApproval)));
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, format!("starts-review-{task}"), cx).await;
+    wait(entity, cx, move |ui| ui.page == Page::Task(task)).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_FINDINGS_HOLD", "Assisted start").await;
+    activate_button(handle, entity, format!("approve-start-{worker}"), cx).await;
+    wait(entity, cx, move |ui| ui.view.state.workers[&worker].done()).await;
+    println!("Verified an approved start of an assisted task with the keyboard");
+}
+
+// Exercise the same keyboard menu for a new task, update and follow-up.
+async fn pick_writer(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
     let open = |cx: &mut AsyncApp| {
         handle
             .update(cx, |_, w, cx| {
@@ -926,6 +1617,10 @@ async fn reference(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncA
         key(handle, stroke, cx).await;
     }
     assert!(open(cx).is_none());
+}
+
+async fn reference(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
+    pick_writer(handle, entity, cx).await;
     entity.read_with(cx, |ui, cx| {
         assert!(
             ui.val("description", cx)
@@ -937,6 +1632,10 @@ async fn reference(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncA
         );
     });
     println!("Verified a keyboard file reference in the prompt");
+    paste_picture(entity, cx).await;
+}
+
+async fn paste_picture(entity: &Entity<Ui>, cx: &mut AsyncApp) {
     // Call the paste handler itself. Never touch the system clipboard.
     entity.update(cx, |ui, cx| {
         let icon = include_bytes!("../../assets/icon-dev.png").to_vec();
@@ -1084,13 +1783,135 @@ async fn refusal(entity: &Entity<Ui>, why: &str, cx: &mut AsyncApp) {
     }
     panic!("Expected a refusal: {why}");
 }
+/// Invalid assignments and machine-local setup must return to the
+/// original inputs. Neither visiting settings nor a recheck may dispatch.
+async fn repair_assignment(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::New);
+        ui.assignments_open = true;
+        cx.notify();
+    });
+    settle(cx).await;
+    write(
+        handle,
+        entity,
+        "description",
+        "Repair the second assignment",
+        cx,
+    )
+    .await;
+    entity.update(cx, |ui, cx| {
+        ui.add_instance(0);
+        cx.notify();
+    });
+    settle(cx).await;
+    write(handle, entity, "agent1", "missing-agent", cx).await;
+    write(handle, entity, "extra1", "Keep this worker instruction", cx).await;
+    activate_button(handle, entity, "toggle-assignments".into(), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "review".into(), cx).await;
+    refusal(entity, "Missing agent missing-agent", cx).await;
+    settle(cx).await;
+    // A covered window gets no frames. The focus must still arrive.
+    cx.update(|cx| cx.hide());
+    wait_hidden(handle, true, cx).await;
+    activate_button(handle, entity, "fix-agent1-1".into(), cx).await;
+    focused(handle, entity, "agent1", cx).await;
+    cx.update(|cx| cx.activate(true));
+    wait_hidden(handle, false, cx).await;
+    assert!(entity.read_with(cx, |ui, _| ui.assignments_open));
+    write(handle, entity, "agent1", "codex", cx).await;
+    activate_button(handle, entity, "recheck-editor".into(), cx).await;
+    refusal(entity, "read-only", cx).await;
+    settle(cx).await;
+    let original = entity.read_with(cx, |ui, cx| ui.task_draft(cx).unwrap());
+    activate_button(handle, entity, "fix-codex".into(), cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.page == Page::Settings && ui.fields.contains_key("codex-cli"));
+        assert!(!ui.probing && ui.view.state.tasks.is_empty());
+    });
+    activate_button(handle, entity, "resume-draft".into(), cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        assert_eq!(ui.task_draft(cx).unwrap(), original);
+        assert!(ui.review.is_none() && ui.view.state.tasks.is_empty());
+    });
+    write(handle, entity, "agent1", "mock", cx).await;
+    write(handle, entity, "resources1", "test-db, test-db", cx).await;
+    activate_button(handle, entity, "review".into(), cx).await;
+    refusal(entity, "Duplicate resource", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "fix-resources1-1".into(), cx).await;
+    focused(handle, entity, "resources1", cx).await;
+    write(handle, entity, "resources1", "test-db", cx).await;
+    for (key, level) in [("assisted", Some(Level::Assisted)), ("project", None)] {
+        activate_button(handle, entity, format!("autonomy-{key}"), cx).await;
+        entity.read_with(cx, |ui, cx| {
+            assert_eq!(ui.task_draft(cx).unwrap().autonomy, level);
+        });
+    }
+    // Item 1 writes no file, so nobody can create this input.
+    entity.update(cx, |ui, cx| {
+        ui.work[1].after = vec![0];
+        cx.notify();
+    });
+    settle(cx).await;
+    write(handle, entity, "planned1", "docs/api.yaml", cx).await;
+    activate_button(handle, entity, "recheck-editor".into(), cx).await;
+    refusal(entity, "Item 2 needs docs/api.yaml", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "fix-planned1-1".into(), cx).await;
+    focused(handle, entity, "planned1", cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_ROLE_HOLD", "Planned input").await;
+    write(handle, entity, "planned1", "", cx).await;
+    entity.update(cx, |ui, cx| {
+        ui.work[1].after.clear();
+        cx.notify();
+    });
+    settle(cx).await;
+    println!("Verified a planned input without a source and its field");
+    activate_button(handle, entity, "recheck-editor".into(), cx).await;
+    wait(entity, cx, |ui| ui.review.is_some()).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.view.state.tasks.is_empty());
+        let after = &ui.review.as_ref().unwrap().1;
+        assert_eq!(
+            after.work[1].assignment.instructions,
+            original.work[1].assignment.instructions
+        );
+        assert_eq!(after.work[1].assignment.exclusive, ["test-db"]);
+    });
+    activate_button(handle, entity, "back".into(), cx).await;
+    wait(entity, cx, |ui| ui.command.is_none() && !ui.pending).await;
+    println!(
+        "Repaired a second worker, visited Codex settings and rechecked resources without dispatch."
+    );
+}
+
 /// A required question and a result without a check both hold the start.
 async fn agree(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
+    repair_assignment(handle, entity, cx).await;
     entity.update(cx, |ui, cx| {
         ui.go(Page::New);
         cx.notify();
     });
     wait(entity, cx, |ui| ui.command.is_none() && !ui.pending).await;
+    // The user has already changed the draft by the time an earlier
+    // report arrives, including its required question and failed check.
+    entity.update(cx, |ui, cx| {
+        let mut old = ui.task_draft(cx).unwrap();
+        old.description = "Old brief\nPrevious question?".into();
+        old.required = vec!["Previous question?".into()];
+        ui.send(Cmd::Preview(old));
+        cx.notify();
+    });
+    wait(entity, cx, |ui| ui.command.is_none() && !ui.pending).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.questions.is_empty() && ui.checks.is_empty());
+        assert!(ui.review.is_none() && ui.view.state.tasks.is_empty());
+    });
+    println!("Discarded a late review with a required question.");
     let brief = "Export the orders\nAll orders or only this page?";
     write(handle, entity, "description", brief, cx).await;
     settle(cx).await;
@@ -1099,7 +1920,22 @@ async fn agree(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) 
     settle(cx).await;
     activate_button(handle, entity, "require-0".into(), cx).await;
     refusal(entity, "All orders or only this page?", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "fix-question".into(), cx).await;
+    focused(handle, entity, "ask-0", cx).await;
     write(handle, entity, "ask-0", "All orders", cx).await;
+    settle(cx).await;
+    entity.update(cx, |ui, cx| {
+        let original = ui.questions.clone();
+        let mut extra = original[0].clone();
+        extra.text = "Which currency?".into();
+        ui.set_questions(vec![extra, original[0].clone()]);
+        assert!(ui.val("ask-0", cx).is_empty());
+        assert_eq!(ui.val("ask-1", cx), "All orders");
+        ui.set_questions(original);
+        assert_eq!(ui.val("ask-0", cx), "All orders");
+        cx.notify();
+    });
     settle(cx).await;
     activate_button(handle, entity, "add-answers".into(), cx).await;
     wait(entity, cx, |ui| ui.review.is_some()).await;
@@ -1119,8 +1955,56 @@ async fn agree(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) 
     activate_button(handle, entity, "review".into(), cx).await;
     refusal(entity, "Criterion 1 has no check", cx).await;
     settle(cx).await;
-    activate_button(handle, entity, "criterion-edit-0".into(), cx).await;
+    let (before, offset) = entity.read_with(cx, |ui, cx| {
+        (ui.task_draft(cx).unwrap(), ui.editor_scroll.offset())
+    });
+    activate_button(handle, entity, "fix-project".into(), cx).await;
     settle(cx).await;
+    assert!(entity.read_with(cx, |ui, _| ui.suspended.is_some()));
+    write(handle, entity, "name", "Discarded edit", cx).await;
+    activate_button(handle, entity, "go-Projects".into(), cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        assert_eq!(ui.task_draft(cx).unwrap(), before);
+        assert_eq!(ui.editor_scroll.offset(), offset);
+        assert!(ui.review.is_none() && ui.suspended.is_none());
+        assert!(ui.view.state.tasks.is_empty());
+    });
+    activate_button(handle, entity, "review".into(), cx).await;
+    refusal(entity, "Criterion 1 has no check", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "fix-project".into(), cx).await;
+    settle(cx).await;
+    write(
+        handle,
+        entity,
+        "context",
+        "Scoped context with updated requirements",
+        cx,
+    )
+    .await;
+    activate_button(handle, entity, "save".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.page == Page::New && ui.suspended.is_none()
+    })
+    .await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        assert_eq!(
+            ui.view.state.projects[&before.project].context,
+            "Scoped context with updated requirements"
+        );
+        assert_eq!(ui.task_draft(cx).unwrap(), before);
+        assert_eq!(ui.editor_scroll.offset(), offset);
+        assert!(ui.review.is_none() && ui.view.state.tasks.is_empty());
+    });
+    println!("Saved project settings and restored the draft and scroll position.");
+    activate_button(handle, entity, "review".into(), cx).await;
+    refusal(entity, "Criterion 1 has no check", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "fix-result".into(), cx).await;
+    focused(handle, entity, "criterion-check", cx).await;
+    println!("Returned to the same draft, focused the required question and missing check.");
     write(
         handle,
         entity,
@@ -1145,6 +2029,266 @@ async fn agree(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) 
         assert!(ui.view.state.tasks.is_empty());
     });
     println!("Verified a required decision and a result with its check");
+    activate_button(handle, entity, "back".into(), cx).await;
+    settle(cx).await;
+    entity.update(cx, |ui, cx| {
+        ui.add_instance(0);
+        ui.add_instance(0);
+        ui.work[1].after = vec![0];
+        ui.work[2].after = vec![1];
+        ui.assignments_open = true;
+        cx.notify();
+    });
+    settle(cx).await;
+    write(
+        handle,
+        entity,
+        "extra0",
+        "Document how to use cursor pagination.",
+        cx,
+    )
+    .await;
+    activate_button(handle, entity, "criterion-edit-0".into(), cx).await;
+    settle(cx).await;
+    write(handle, entity, "criterion-output", "pagination", cx).await;
+    write(handle, entity, "attempt-limit", "2", cx).await;
+    settle(cx).await;
+    for key in ["criterion-save", "reviewer-0-1", "consumer-0-2", "review"] {
+        activate_button(handle, entity, key.into(), cx).await;
+        settle(cx).await;
+    }
+    wait(entity, cx, |ui| ui.review.is_some()).await;
+    entity.read_with(cx, |ui, _| {
+        let (_, draft, configs) = ui.review.as_ref().unwrap();
+        let output = draft.criteria[0].output.as_ref().unwrap();
+        assert_eq!(draft.attempt_limit, Some(2));
+        assert_eq!(output.id, "pagination");
+        assert_eq!(output.consumers, [2]);
+        let differences = ui.comparison.changes.join(" ");
+        assert!(
+            differences.contains("attempt limit")
+                && differences.contains("Item 2 added")
+                && differences.contains("Item 1 · context"),
+            "{differences}"
+        );
+        assert!(configs[2].context.contains("Required input · pagination"));
+        assert!(!configs[1].context.contains("Required input · pagination"));
+        assert!(ui.view.state.tasks.is_empty());
+    });
+    println!("Verified a checked output and its recipient before launch");
+    activate_button(handle, entity, "back".into(), cx).await;
+    settle(cx).await;
+    entity.update(cx, |ui, cx| {
+        ui.assignments_open = true;
+        cx.notify();
+    });
+    settle(cx).await;
+    write(handle, entity, "resources2", "emulator-1, test-db", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "save-draft".into(), cx).await;
+    wait(entity, cx, |ui| ui.versions.version.is_some()).await;
+    let original = entity.read_with(cx, |ui, cx| ui.task_draft(cx).unwrap());
+    assert_eq!(
+        original.work[2].assignment.exclusive,
+        ["emulator-1", "test-db"]
+    );
+    let version = original.saved_version.unwrap();
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::New);
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, "saved-drafts".into(), cx).await;
+    settle(cx).await;
+    for _ in 0..2 {
+        activate_button(handle, entity, format!("open-draft-{version}"), cx).await;
+        settle(cx).await;
+    }
+    wait(entity, cx, |ui| ui.versions.version == Some(version)).await;
+    entity.read_with(cx, |ui, cx| {
+        assert_eq!(ui.task_draft(cx).unwrap(), original);
+        assert!(ui.review.is_none());
+        assert!(ui.view.state.tasks.is_empty());
+    });
+    activate_button(handle, entity, "review".into(), cx).await;
+    wait(entity, cx, |ui| ui.review.is_some()).await;
+    println!(
+        "Reopened the exact saved version with resources and checked inputs. Fresh review required."
+    );
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_REVIEW_HOLD", "Task review").await;
+    activate_button(handle, entity, "context-sources-0".into(), cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.comparison.expanded.contains(&0));
+        let trace = ui
+            .checks
+            .iter()
+            .filter_map(|c| c.context.as_ref())
+            .find(|trace| trace.item == 0)
+            .unwrap();
+        assert!(
+            trace
+                .sources
+                .iter()
+                .any(|s| s.label == "Project / notes.md")
+        );
+        assert_eq!(
+            trace.sources.iter().map(|s| s.bytes).sum::<usize>(),
+            ui.review.as_ref().unwrap().2[0].context.len()
+        );
+    });
+    println!("Verified context sources and exact byte totals for the first recipient.");
+    let prior = entity.read_with(cx, |ui, _| ui.review.as_ref().unwrap().0);
+    activate_button(handle, entity, "check-again".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.review.as_ref().is_some_and(|r| r.0 != prior)
+    })
+    .await;
+    settle(cx).await;
+    write(handle, entity, "review-filter", "emulator-1", cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        let (_, draft, _) = ui.review.as_ref().unwrap();
+        assert_eq!(ui.filtered_items(draft, cx), [2]);
+        assert!(
+            ui.comparison.changes[0].starts_with("No changes"),
+            "{:?}",
+            ui.comparison.changes
+        );
+        assert_eq!(*draft, original);
+    });
+    activate_button(handle, entity, "review-show-all".into(), cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        let (_, draft, _) = ui.review.as_ref().unwrap();
+        assert_eq!(ui.filtered_items(draft, cx), [0, 1, 2]);
+        assert_eq!(*draft, original);
+    });
+    activate_button(handle, entity, "back".into(), cx).await;
+    settle(cx).await;
+    entity.update(cx, |ui, cx| {
+        ui.work[0].scenario = Scenario::Edit;
+        ui.work[1].scenario = Scenario::Edit;
+        ui.work[1].after.clear();
+        ui.pickers.remove(&choices::Field::Waits(1));
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, "order-0-1".into(), cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        let d = ui.task_draft(cx).unwrap();
+        assert_eq!(d.work[1].after, [0]);
+        assert!(d.shared_writes().is_empty());
+        assert!(ui.review.is_none() && ui.view.state.tasks.is_empty());
+    });
+    println!("Verified assignment filtering and a reviewed write order without dispatch.");
+    entity.update(cx, |ui, cx| {
+        let result = &mut ui.criteria[0];
+        result.verifier = Some(2);
+        result.output = None;
+        // A saved version would need a new save before each review.
+        ui.versions = Default::default();
+        // This project has no Git repository, so nothing edits in the review.
+        for item in &mut ui.work[..2] {
+            item.scenario = Scenario::Complete;
+        }
+        cx.notify();
+    });
+    write(handle, entity, "extra1", "Add an example.", cx).await;
+    write(handle, entity, "scope0", "src/export", cx).await;
+    write(handle, entity, "scope1", "src/export, docs", cx).await;
+    settle(cx).await;
+    entity.read_with(cx, |ui, cx| {
+        let draft = ui.task_draft(cx).unwrap();
+        let both = mandoor::team::Smaller::Combine(0, 1);
+        assert_eq!(draft.smaller().first(), Some(&both), "{:#?}", draft.work);
+    });
+    activate_button(handle, entity, "team-keep".into(), cx).await;
+    settle(cx).await;
+    entity.update(cx, |ui, cx| {
+        let draft = ui.task_draft(cx).unwrap();
+        assert_eq!(draft.work.len(), 3, "Keeping the team changes nothing");
+        assert!(ui.smaller_team(&draft, cx).is_none());
+        ui.comparison.kept = None;
+        cx.notify();
+    });
+    settle(cx).await;
+    activate_button(handle, entity, "review".into(), cx).await;
+    wait(entity, cx, |ui| ui.review.is_some()).await;
+    settle(cx).await;
+    activate_button(handle, entity, "team-combine-0-1".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.review
+            .as_ref()
+            .is_some_and(|(_, d, _)| d.work.len() == 2)
+    })
+    .await;
+    entity.read_with(cx, |ui, _| {
+        let (_, draft, _) = ui.review.as_ref().unwrap();
+        let text = &draft.work[0].assignment.instructions;
+        assert!(text.starts_with("Document how") && text.ends_with("Add an example."));
+        assert_eq!(draft.work[1].after, [0]);
+        assert_eq!(draft.criteria[0].verifier, Some(1));
+        assert!(ui.needed_for(draft, 0).unwrap().contains("owns"));
+        assert!(ui.needed_for(draft, 1).unwrap().contains("checks"));
+        assert!(ui.view.state.tasks.is_empty());
+    });
+    println!("Verified a smaller team with the keyboard, without dispatch.");
+    let before = entity.read_with(cx, |ui, cx| ui.val("description", cx));
+    let brief = format!("{before}\nPagination: all pages");
+    for everyone in [false, true] {
+        activate_button(handle, entity, "back".into(), cx).await;
+        entity.update(cx, |ui, cx| {
+            ui.assignments_open = true;
+            cx.notify();
+        });
+        settle(cx).await;
+        handle
+            .update(cx, |_, w, cx| {
+                let prompt = entity.read(cx).prompt_state().unwrap();
+                prompt.update(cx, |state, cx| state.set_value(brief.clone(), w, cx));
+            })
+            .unwrap();
+        write(handle, entity, "extra0", "Pagination: current page", cx).await;
+        write(handle, entity, "token-budget", "100000", cx).await;
+        settle(cx).await;
+        activate_button(handle, entity, "review".into(), cx).await;
+        wait(entity, cx, |ui| ui.review.is_some()).await;
+        settle(cx).await;
+        let asked = entity.read_with(cx, |ui, _| {
+            let mut open = ui.questions.iter().filter(|q| q.answer.is_none());
+            open.position(|q| q.text.contains("Pagination")).unwrap()
+        });
+        let choice = if everyone { "0" } else { "exception" };
+        let id = format!("decide-{asked}-{choice}");
+        activate_button(handle, entity, id, cx).await;
+        wait(entity, cx, |ui| {
+            ui.review
+                .as_ref()
+                .is_some_and(|(_, d, _)| d.description.contains("Answer: all pages"))
+        })
+        .await;
+        entity.read_with(cx, |ui, _| {
+            let (_, draft, _) = ui.review.as_ref().unwrap();
+            let text = &draft.work[0].assignment.instructions;
+            if everyone {
+                assert_eq!(text, "Pagination: all pages");
+            } else {
+                assert_eq!(text, "Pagination: current page");
+                assert!(draft.description.contains("except current page for 1 · "));
+            }
+            assert_eq!(draft.token_budget, Some(100_000));
+            let budget = ui.checks.iter().find(|c| c.name == "Token budget");
+            assert_eq!(budget.unwrap().outcome, Outcome::Passed);
+            let said = |c: &&Check| c.name == "Instructions";
+            assert!(ui.checks.iter().find(said).is_none());
+            assert!(ui.view.state.tasks.is_empty());
+        });
+        settle(cx).await;
+    }
+    println!("Verified a decision for everyone and an exception with the keyboard.");
 }
 
 /// A private specialization of a shared worker is suggested by a file, used
@@ -1219,8 +2363,54 @@ async fn specialization(
     })
     .await;
     std::fs::remove_file(&marker).unwrap();
+    // A second version, then the first one again from its history.
+    let rules = move |ui: &Ui| saved(ui).map(|role| role.settings.instructions);
     edit(cx);
     settle(cx).await;
+    activate_button(handle, entity, "edit-local:pages".into(), cx).await;
+    write(handle, entity, "role-context", "Test the empty page", cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "apply".into(), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "save".into(), cx).await;
+    wait(entity, cx, move |ui| {
+        rules(ui).as_deref() == Some("Test the empty page")
+    })
+    .await;
+    edit(cx);
+    settle(cx).await;
+    activate_button(handle, entity, "edit-local:pages".into(), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "role-history".into(), cx).await;
+    wait(entity, cx, |ui| ui.revisions.ids().len() == 2).await;
+    let first = entity.read_with(cx, |ui, _| ui.revisions.ids()[1]);
+    settle(cx).await;
+    activate_button(handle, entity, format!("compare-role-{first}"), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, format!("inherited-{first}"), cx).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_ROLE_HOLD", "Role versions").await;
+    activate_button(handle, entity, format!("restore-role-{first}"), cx).await;
+    settle(cx).await;
+    // Nothing is saved until the user applies and saves it.
+    entity.read_with(cx, |ui, cx| {
+        assert_eq!(ui.val("role-context", cx), "");
+        assert_eq!(rules(ui).as_deref(), Some("Test the empty page"));
+    });
+    activate_button(handle, entity, "apply".into(), cx).await;
+    settle(cx).await;
+    activate_button(handle, entity, "save".into(), cx).await;
+    wait(entity, cx, move |ui| rules(ui).as_deref() == Some("")).await;
+    println!("Verified an earlier role version with the keyboard");
+    edit(cx);
+    settle(cx).await;
+    activate_button(handle, entity, "autonomy-limit-assisted".into(), cx).await;
+    settle(cx).await;
+    capture_window(handle, cx, "MANDOOR_SMOKE_ROLE_HOLD", "Autonomy limit").await;
+    entity.read_with(cx, |ui, _| {
+        assert_eq!(ui.edit.autonomy, Some(Level::Assisted));
+    });
+    activate_button(handle, entity, "autonomy-limit-unset".into(), cx).await;
     activate_button(handle, entity, "reset-local:pages".into(), cx).await;
     settle(cx).await;
     activate_button(handle, entity, "remove-role".into(), cx).await;
@@ -1229,9 +2419,31 @@ async fn specialization(
     activate_button(handle, entity, "save".into(), cx).await;
     wait(entity, cx, move |ui| saved(ui).is_none()).await;
     println!("Verified a suggested worker specialization with the keyboard");
+    // A new project starts without workers and suggests one that it names.
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Project(0));
+        cx.notify();
+    });
+    settle(cx).await;
+    write(handle, entity, "name", "QA for the shop", cx).await;
+    settle(cx).await;
+    let on = |ui: &Ui| ui.edit.enabled_roles(ui.view.coordinator.as_ref().unwrap());
+    assert!(entity.read_with(cx, |ui, _| on(ui).is_empty()));
+    capture_window(handle, cx, "MANDOOR_SMOKE_ROLE_HOLD", "Project workers").await;
+    activate_button(handle, entity, "staff-demo".into(), cx).await;
+    settle(cx).await;
+    assert_eq!(entity.read_with(cx, |ui, _| on(ui)), ["demo"]);
+    entity.update(cx, |ui, cx| {
+        ui.go(Page::Projects);
+        cx.notify();
+    });
+    settle(cx).await;
+    println!("Verified the worker choice of a new project with the keyboard");
 }
 
 pub(super) async fn run(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
+    #[cfg(target_os = "macos")]
+    notices(handle, cx).await;
     let id = entity.update(cx, |ui, cx| {
         let root = std::path::PathBuf::from(std::env::var_os("MANDOOR_SMOKE_FLOW").unwrap())
             .canonicalize()
@@ -1276,10 +2488,14 @@ pub(super) async fn run(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut A
         key(handle, "tab", cx).await;
         key(handle, "space", cx).await;
         assert!(entity.read_with(cx, |ui, _| {
-            ui.edit.overrides.get("demo").is_some_and(|s| s.disabled)
+            let c = ui.view.coordinator.as_ref().unwrap();
+            ui.edit.role(c, "demo").unwrap().1.disabled
         }));
         key(handle, "space", cx).await;
-        assert!(entity.read_with(cx, |ui, _| !ui.edit.overrides["demo"].disabled));
+        assert!(entity.read_with(cx, |ui, _| {
+            let c = ui.view.coordinator.as_ref().unwrap();
+            !ui.edit.role(c, "demo").unwrap().1.disabled
+        }));
         entity.update(cx, |ui, cx| {
             ui.edit.defaults = vec!["demo".into()];
             cx.notify();
@@ -1797,6 +3013,61 @@ pub(super) async fn run(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut A
         assert_eq!(external.config.writes, Policy::Deny);
     });
     println!("Verified two CLI profiles, quota block and one reviewed switch in GPUI");
+    let previous = entity.read_with(cx, |ui, _| {
+        ui.view.state.workers.values().next_back().unwrap().id
+    });
+    settle(cx).await;
+    activate_button(handle, entity, format!("follow-up-{previous}"), cx).await;
+    wait(entity, cx, |ui| ui.fields.contains_key("steer-text")).await;
+    write(handle, entity, "steer-text", "Check again", cx).await;
+    activate_button(handle, entity, "steer-review".into(), cx).await;
+    wait(entity, cx, |ui| ui.following.is_some() && ui.review_ready()).await;
+    activate_button(handle, entity, "edit-follow-up".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.following.is_none() && ui.review.is_none()
+    })
+    .await;
+    assert_eq!(std::fs::read(accounts[1].home.join("sent")).unwrap(), b"1");
+    write(
+        handle,
+        entity,
+        "steer-text",
+        "Verify the second example",
+        cx,
+    )
+    .await;
+    pick_writer(handle, entity, cx).await;
+    activate_button(handle, entity, "steer-review".into(), cx).await;
+    wait(entity, cx, |ui| ui.following.is_some() && ui.review_ready()).await;
+    entity.read_with(cx, |ui, _| {
+        let config = &ui.review.as_ref().unwrap().2[0];
+        assert!(config.context.contains("Verify the second example"));
+        assert!(config.context.contains("# Writer"));
+        assert!(
+            ui.following
+                .as_ref()
+                .unwrap()
+                .references
+                .iter()
+                .any(|p| p.ends_with("workers/writer.md"))
+        );
+        assert!(!config.context.contains("Check again"));
+        assert_eq!(config.account, Some(accounts[1].id()));
+    });
+    activate_button(handle, entity, "send-follow-up".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.view.state.workers[&previous].replaced_by.is_some() && ui.view.state.idle()
+    })
+    .await;
+    entity.read_with(cx, |ui, _| {
+        let first = &ui.view.state.workers[&previous];
+        let next = &ui.view.state.workers[&first.replaced_by.unwrap()];
+        assert_eq!(next.status(), Status::Completed);
+        assert_ne!(next.backend_session, first.backend_session);
+        assert_eq!(std::fs::read(accounts[1].home.join("sent")).unwrap(), b"11");
+        assert_eq!(std::fs::read(accounts[0].home.join("sent")).unwrap(), b"1");
+    });
+    println!("Verified keyboard follow-up, edit, review and one fresh session");
     let url = reqwest::Url::from_file_path(dir.join("rules"))
         .unwrap()
         .to_string();
@@ -1831,4 +3102,151 @@ pub(super) async fn run(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut A
         assert!(ui.view.codex_cli.is_some(), "Switching kept local settings");
     });
     println!("Verified fetching and selecting a Git coordinator in GPUI");
+}
+
+/// Real keyboard handlers in a disposable project. Applying a draft must
+/// preserve the brief and never start any workers.
+pub(super) async fn workflow(handle: AnyWindowHandle, entity: &Entity<Ui>, cx: &mut AsyncApp) {
+    let id = entity.update(cx, |ui, cx| {
+        let id = ui
+            .view
+            .state
+            .projects
+            .values()
+            .find(|p| p.name == "P0")
+            .unwrap()
+            .id;
+        ui.go(Page::Projects);
+        ui.inspection.test_copy = Some(String::new());
+        cx.notify();
+        id
+    });
+    settle(cx).await;
+    activate_button(handle, entity, format!("check-project-{id}"), cx).await;
+    wait(entity, cx, |ui| ui.inspection.report.is_some()).await;
+    entity.read_with(cx, |ui, _| {
+        let report = ui.inspection.report.as_ref().unwrap();
+        assert!(report.complete(), "{:?}", report.issues);
+        assert_eq!(report.findings.len(), 3);
+        assert_eq!(report.unconfirmed.len(), 1);
+        assert!(ui.edit.defaults.is_empty());
+    });
+    for (i, command) in [(1, "go test ./..."), (2, "flutter test")] {
+        activate_button(handle, entity, format!("inspect-module-{i}"), cx).await;
+        activate_button(handle, entity, "inspect-copy".into(), cx).await;
+        entity.read_with(cx, |ui, _| {
+            assert_eq!(ui.inspection.test_copy.as_deref(), Some(command))
+        });
+    }
+    capture_window(handle, cx, "MANDOOR_SMOKE_PROJECT_HOLD", "Project check").await;
+    activate_button(handle, entity, "inspect-review".into(), cx).await;
+    activate_button(handle, entity, "inspect-add-0".into(), cx).await;
+    entity.read_with(cx, |ui, _| {
+        assert_eq!(ui.edit.defaults.len(), 1);
+        assert!(ui.view.state.projects[&id].defaults.is_empty());
+    });
+    activate_button(handle, entity, "inspect-project".into(), cx).await;
+    wait(entity, cx, |ui| {
+        ui.inspection.report.as_ref().is_some_and(|r| r.compared)
+    })
+    .await;
+    activate_button(handle, entity, "inspect-skip".into(), cx).await;
+    entity.update(cx, |ui, cx| {
+        assert!(ui.inspection.report.is_none());
+        assert_eq!(ui.edit.defaults.len(), 1);
+        assert!(ui.view.state.tasks.is_empty());
+        ui.inspection.test_copy = None;
+        ui.go(Page::New);
+        ui.pick_project(id);
+        cx.notify();
+    });
+    settle(cx).await;
+    write(
+        handle,
+        entity,
+        "description",
+        "Add login to a Flutter app with a Go backend.",
+        cx,
+    )
+    .await;
+    activate_button(handle, entity, "workflows".into(), cx).await;
+    activate_button(handle, entity, "workflow-new-feature".into(), cx).await;
+    wait(entity, cx, |ui| ui.workflows.pending.is_some()).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.workflows.preview.is_none() && ui.work.is_empty());
+    });
+    // The temporary project contains admin and mobile, in that order.
+    activate_button(handle, entity, "workflow-module-1".into(), cx).await;
+    wait(entity, cx, |ui| ui.workflows.preview.is_some()).await;
+    entity.read_with(cx, |ui, _| {
+        assert!(ui.work.is_empty() && ui.view.state.tasks.is_empty());
+        assert!(
+            ui.workflows
+                .preview
+                .as_ref()
+                .unwrap()
+                .1
+                .summary
+                .contains("riverpod.yaml")
+        );
+    });
+    if std::env::var_os("MANDOOR_SMOKE_HOLD").is_some() {
+        handle
+            .update(cx, |_, w, cx| {
+                cx.activate(true);
+                w.activate_window();
+                w.refresh();
+            })
+            .unwrap();
+        settle(cx).await;
+        println!("Workflow preview ready for window {}", std::process::id());
+        for _ in 0..30 {
+            handle.update(cx, |_, w, _| w.refresh()).unwrap();
+            smoke_pause(120, cx).await;
+        }
+    }
+    activate_button(handle, entity, "workflow-apply".into(), cx).await;
+    wait(entity, cx, |ui| ui.work.len() == 11 && ui.assignments_open).await;
+    entity.read_with(cx, |ui, cx| {
+        let draft = ui.task_draft(cx).unwrap();
+        assert!(draft.workflow.is_some() && draft.description.starts_with("Add login"));
+        assert_eq!(draft.work[3].scope, ["mobile"]);
+        assert_eq!(draft.work[4].after, [2]);
+        assert!(
+            draft.work[3]
+                .assignment
+                .instructions
+                .contains("riverpod.yaml")
+        );
+        assert_eq!(draft.criteria.len(), 4);
+        assert!(ui.view.state.tasks.is_empty());
+    });
+    let original = entity.read_with(cx, |ui, cx| ui.task_draft(cx).unwrap());
+    activate_button(handle, entity, "workflows".into(), cx).await;
+    activate_button(handle, entity, "rehearse".into(), cx).await;
+    wait(entity, cx, |ui| ui.workflows.rehearsal.is_some()).await;
+    activate_button(handle, entity, "trial-slot".into(), cx).await;
+    activate_button(handle, entity, "trial-item-2".into(), cx).await;
+    entity.read_with(cx, |ui, _| {
+        let (_, plan) = ui.workflows.rehearsal.as_ref().unwrap();
+        let trial = plan.project(ui.workflows.trial);
+        assert!(trial.groups.iter().all(|g| g.len() == 1));
+        assert!(!trial.holds.is_empty() && !trial.issues.is_empty());
+    });
+    activate_button(handle, entity, "trial-fail-2".into(), cx).await;
+    entity.read_with(cx, |ui, _| {
+        let (_, plan) = ui.workflows.rehearsal.as_ref().unwrap();
+        assert!(
+            plan.project(ui.workflows.trial)
+                .holds
+                .iter()
+                .any(|(i, why)| *i == 2 && why.contains("Failed"))
+        );
+    });
+    activate_button(handle, entity, "workflows".into(), cx).await;
+    entity.read_with(cx, |ui, cx| {
+        assert!(ui.workflows.rehearsal.is_none() && ui.view.state.tasks.is_empty());
+        assert_eq!(original, ui.task_draft(cx).unwrap());
+    });
+    println!("Verified module choice and discarded a one-slot rehearsal without launch");
 }

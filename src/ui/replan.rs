@@ -27,10 +27,13 @@ impl Ui {
         let review = self.replan.as_ref()?.review.as_ref()?;
         Some(&review.differences)
     }
-    /// Nothing once all work has ended.
+    /// A pending release can still have a shared result revised.
     pub(super) fn replan_button(&self, task: &mandoor::engine::Task, cx: &Ctx) -> Option<Button> {
         let state = &self.view.state;
-        if self.replan.is_some() || !state.can_change_plan(task) {
+        if self.replan.is_some()
+            || (!state.can_change_plan(task)
+                && !(0..task.criteria.len()).any(|n| state.can_revise(task, n)))
+        {
             return None;
         }
         let id = task.id;
@@ -117,6 +120,28 @@ impl Ui {
         cx: &mut Ctx,
     ) -> Option<Div> {
         let open = self.replan.as_ref().filter(|r| r.plan.task == task.id)?;
+        if self.view.state.awaiting_release(task) {
+            let mut body = panel(cx)
+                .child(heading("Replan a checked result"))
+                .child(hint("Review who needs to repeat their work before replacing a result. No files will be edited.", cx).whitespace_normal());
+            for (n, c) in task.criteria.iter().enumerate() {
+                if self.view.state.can_revise(task, n) {
+                    body = body
+                        .child(format!("{}. {}", n + 1, c.text))
+                        .child(self.return_controls(task.id, n, true, window, cx));
+                }
+            }
+            return Some(body.child(row().child(button(
+                "replan-close",
+                "Close",
+                false,
+                cx,
+                |ui, _| {
+                    ui.returning = None;
+                    ui.close_replan();
+                },
+            ))));
+        }
         let plan = open.plan.clone();
         let review = open.review.clone();
         let next = self.view.state.next_worker(task);
@@ -158,6 +183,13 @@ impl Ui {
             "Only work that has not started can change or go away. Everything else goes on.",
             cx,
         ));
+        for (n, c) in task.criteria.iter().enumerate() {
+            if self.view.state.can_revise(task, n) {
+                body = body.child(heading(format!("Replace checked result · {}",c.text)))
+                    .child(hint("Queued recipients will wait for the new check. Finish or cancel affected work already running before you replace this result.", cx).whitespace_normal())
+                    .child(self.return_controls(task.id,n,true,window,cx));
+            }
+        }
         for (n, step) in plan.steps.iter().enumerate() {
             let id = step.worker;
             let mut waits = row().flex_wrap().child(hint("Waits for", cx));
@@ -282,6 +314,7 @@ impl Ui {
         body = body.child(
             row()
                 .child(button("replan-close", "Close", false, cx, |ui, _| {
+                    ui.returning = None;
                     ui.close_replan()
                 }))
                 .child(button(

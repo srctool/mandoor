@@ -34,11 +34,31 @@ impl Outcome {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Repair {
+    Worker(usize, AssignmentField),
+    Codex,
+    Provider(Provider),
+    Folder,
+}
+
+/// Display metadata for one reviewed assignment. Not part of the
+/// worker prompt, capability, saved draft or persistent journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextReport {
+    pub item: usize,
+    pub sources: Vec<ContextSource>,
+    pub skills: Vec<String>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
     pub outcome: Outcome,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Repair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextReport>,
 }
 
 #[derive(Default)]
@@ -57,7 +77,16 @@ impl Report {
             name: name.into(),
             outcome,
             reason: reason.into(),
+            repair: None,
+            context: None,
         });
+    }
+    fn target(&mut self, repair: Repair) {
+        if let Some(last) = self.checks.last_mut()
+            && last.outcome == Outcome::Failed
+        {
+            last.repair = Some(repair);
+        }
     }
     fn check<T>(
         &mut self,
@@ -109,9 +138,61 @@ pub(crate) fn run(
     installations: &Installations,
     cli: impl FnOnce() -> Result<Binary>,
 ) -> Result<Report> {
-    draft.validate()?;
     let project = state.project(draft.project)?;
     let mut report = Report::default();
+    if let Err(error) = draft.validate() {
+        for (i, job) in draft.work.iter().take(64).enumerate() {
+            // Without a valid order nobody knows what comes earlier.
+            let levels = draft.levels();
+            for (label, field, validation) in [
+                (
+                    "Resources of item",
+                    AssignmentField::Resources,
+                    job.assignment.check_resources(draft.mode),
+                ),
+                (
+                    "Write scope of worker",
+                    AssignmentField::Scope,
+                    worktree::check_scope(&job.scope),
+                ),
+                (
+                    "Planned inputs of item",
+                    AssignmentField::Planned,
+                    levels.and_then(|_| draft.check_planned(i)),
+                ),
+            ] {
+                if let Err(err) = validation {
+                    report.add(
+                        format!("{label} {}", i + 1),
+                        Outcome::Failed,
+                        format!("{err:#}"),
+                    );
+                    report.target(Repair::Worker(i, field));
+                }
+            }
+        }
+        if !report.checks.is_empty() {
+            return Ok(report);
+        }
+        return Err(error);
+    }
+    report.check(
+        "Autonomy",
+        crate::autonomy::effective(project.autonomy, draft),
+        |level| format!("{}. {}", level.label(), level.effect()),
+    );
+    if let Some(limit) = draft.attempt_limit {
+        let count = draft.work.len();
+        if usize::from(limit) < count {
+            report.add("Attempt limit", Outcome::Warning, format!("{limit} attempts for {count} items. Some work or checks will need approval for another attempt."));
+        } else {
+            report.add(
+                "Attempt limit",
+                Outcome::Passed,
+                format!("{limit} attempts including retries and replacement sessions."),
+            );
+        }
+    }
     if let Some(source) = draft.work.iter().find_map(|w| w.proposed) {
         report.check(format!("Plan #{}", source.plan), crate::proposal::sources(state, draft), |items| {
             let count = items.iter().flatten().count();
@@ -128,6 +209,7 @@ pub(crate) fn run(
         }),
         |_| project.root.display().to_string(),
     );
+    report.target(Repair::Folder);
     report.check(
         "Coordinator",
         on_disk.and_then(|disk| {
@@ -139,6 +221,11 @@ pub(crate) fn run(
         }),
         |_| coordinator.name.clone(),
     );
+    if let Some(stamp) = &draft.workflow {
+        report.check("Workflow", stamp.check(project, coordinator), |_| {
+            "Preset and module evidence verified".into()
+        });
+    }
     report.suggestions = crate::suggest::suggest(project, coordinator, &draft.work);
     let recalled = match &draft.memory {
         Some(_) => Ok(vec![]),
@@ -169,7 +256,7 @@ pub(crate) fn run(
     };
     // A running task keeps its brief. Ask needs no decisions.
     if draft.mode != RunMode::Ask && draft.memory.is_none() {
-        report.questions = crate::interview::questions(&draft.description, &report.memory);
+        report.questions = crate::interview::for_draft(draft, &report.memory);
         let open: Vec<_> = report
             .questions
             .iter()
@@ -197,6 +284,16 @@ pub(crate) fn run(
                 format!("{n} still open in this brief. Answer them or start anyway"),
             ),
         }
+        for (item, line) in crate::interview::overruled(draft, &report.questions) {
+            report.add(
+                "Instructions",
+                Outcome::Warning,
+                format!(
+                    "Item {} still says “{line}”. Your answer says something else",
+                    item + 1
+                ),
+            );
+        }
         if draft.remember {
             let notes = crate::interview::decisions(&report.questions, &report.memory);
             report.check(
@@ -216,25 +313,97 @@ pub(crate) fn run(
             )
         });
     }
+    let mut accounts = vec![];
     for (i, job) in draft.work.iter().enumerate() {
-        let label = format!("Worker {} · {}", i + 1, job.assignment.role);
-        let Some(config) = report.check(
-            label.clone(),
-            project
-                .resolve(coordinator, &job.assignment)
-                .map(|r| r.with_local_model(installations)),
-            |r| {
-                format!(
-                    "{} / {}. Instructions and references resolved",
-                    r.agent, r.model
-                )
+        let mut field = AssignmentField::Agent;
+        let mut trace = Trace::default();
+        let trace_report = |trace: Trace| ContextReport {
+            item: i,
+            sources: trace.sources,
+            skills: if draft.workflow.is_some() {
+                coordinator
+                    .catalog
+                    .matching_skills(&job.assignment.instructions)
+            } else {
+                vec![]
             },
-        ) else {
+        };
+        let label = format!("Worker {} · {}", i + 1, job.assignment.role);
+        planned_inputs(&mut report, draft, project, i);
+        let resolved = project
+            .resolve_at(coordinator, &job.assignment, &mut field, Some(&mut trace))
+            .map(|r| r.with_local_model(installations));
+        // A file that is not there yet can still be somebody's result.
+        let missing = (job.assignment.references.iter()).find(|f| !project.root.join(f).exists());
+        let resolved = match (resolved, missing) {
+            (Err(err), Some(file))
+                if field == AssignmentField::Reference && !job.after.is_empty() =>
+            {
+                Err(err.context(format!(
+                    "If earlier work creates {}, name it as a planned input instead of a reference",
+                    file.display()
+                )))
+            }
+            (resolved, _) => resolved,
+        };
+        let Some(config) = report.check(label.clone(), resolved, |r| {
+            format!(
+                "{} / {}. Instructions and references resolved",
+                r.agent, r.model
+            )
+        }) else {
+            if !trace.sources.is_empty()
+                && let Some(check) = report.checks.last_mut()
+            {
+                check.context = Some(trace_report(trace));
+            }
+            report.target(Repair::Worker(i, field));
             continue;
         };
         let mut config = draft.mode.restrict(config);
-        config.context.push_str(&memory);
-        config.context.push_str(&draft.criteria_for(i));
+        let criteria = draft.criteria_for(i);
+        let base = config.context.len();
+        let memory_sources = report
+            .memory
+            .iter()
+            .filter(|n| n.used)
+            .map(|n| {
+                format!(
+                    "#{}{}",
+                    n.entry.id,
+                    if n.stale.is_empty() { "" } else { " (stale)" }
+                )
+            })
+            .collect::<Vec<_>>();
+        let source = if memory_sources.is_empty() {
+            "Saved task memory".to_owned()
+        } else {
+            format!("Project memory · {}", memory_sources.join(", "))
+        };
+        trace.add(source, memory.len());
+        trace.add("Results and checks", criteria.len());
+        let budget = report.check(
+            format!("{label} · Context budget"),
+            config.include_task(&memory, &criteria),
+            |_| {
+                format!(
+                    "{} · Instructions and references {base} · Memory {} · Results {}",
+                    config.context_usage(),
+                    memory.len(),
+                    criteria.len()
+                )
+            },
+        );
+        if let Some(check) = report.checks.last_mut() {
+            check.context = Some(trace_report(trace));
+        }
+        if budget.is_none() {
+            report.target(Repair::Worker(i, AssignmentField::Context));
+            continue;
+        }
+        if config.adapter == CODEX {
+            accounts.push((i, config.account.clone()));
+        }
         if let Some(provider) = Provider::from_adapter(&config.adapter)
             && !providers::runs(&config.adapter)
         {
@@ -261,6 +430,14 @@ pub(crate) fn run(
                     err.to_string(),
                 ),
             }
+            report.target(Repair::Worker(
+                i,
+                if draft.mode.read_only() {
+                    AssignmentField::Model
+                } else {
+                    AssignmentField::Agent
+                },
+            ));
             report.configs.push(config);
             continue;
         }
@@ -278,6 +455,14 @@ pub(crate) fn run(
                 format!("{simulated} {}", config.writes.label().to_lowercase())
             },
         );
+        let target = if config.adapter == MOCK && job.scenario.edits() {
+            AssignmentField::Scenario
+        } else if draft.mode.read_only() && job.scenario == Scenario::Complete {
+            AssignmentField::Model
+        } else {
+            AssignmentField::Agent
+        };
+        report.target(Repair::Worker(i, target));
         report.configs.push(config);
     }
     if let Some(seconds) = project.mock_reply_timeout_seconds
@@ -306,6 +491,7 @@ pub(crate) fn run(
                 &r.base[..10]
             )
         });
+        report.target(Repair::Folder);
         if let Some(repository) = report.repository.clone() {
             match worktree::uncommitted(&project.root) {
                 Ok(0) => {}
@@ -349,28 +535,25 @@ pub(crate) fn run(
         );
     }
     if edits > 1 {
-        // Ordered work sees the earlier result. Only simultaneous work collides.
-        let order: Vec<_> = draft.work.iter().map(|w| w.after.clone()).collect();
-        let mut shared = vec![];
-        for (i, a) in draft.work.iter().enumerate() {
-            for (j, b) in draft.work.iter().enumerate().skip(i + 1) {
-                if a.scenario.edits()
-                    && b.scenario.edits()
-                    && !upstream(&order, i).contains(&j)
-                    && !upstream(&order, j).contains(&i)
-                    && worktree::overlap(&a.scope, &b.scope)
-                {
-                    shared.push(format!("{} and {}", i + 1, j + 1));
-                }
-            }
-        }
+        let shared = draft
+            .shared_writes()
+            .into_iter()
+            .take(6)
+            .map(|pair| {
+                format!(
+                    "{} and {} · {}",
+                    pair.first + 1,
+                    pair.second + 1,
+                    pair.targets.join(", ")
+                )
+            })
+            .collect::<Vec<_>>();
         let (outcome, reason) = if shared.is_empty() {
             (
                 Outcome::Passed,
                 "Simultaneous workers change different files".into(),
             )
         } else {
-            shared.truncate(6);
             (
                 Outcome::Warning,
                 format!(
@@ -410,19 +593,19 @@ pub(crate) fn run(
     }
     if report.uses(CODEX) {
         report.pins.codex = report.check("Codex CLI", cli(), |_| "Executable found".into());
+        report.target(Repair::Codex);
         if let Some((_, settings)) = Settings::load(paths)? {
-            for (index, config) in report
-                .configs
-                .clone()
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.adapter == CODEX)
-            {
+            for (index, account) in accounts {
                 report.check(
                     format!("Worker {} · Codex account", index + 1),
-                    crate::accounts::find(&settings.codex_accounts, config.account.as_deref()),
+                    crate::accounts::find(&settings.codex_accounts, account.as_deref()),
                     |a| a.map_or_else(|| "CLI default".into(), |a| a.label.clone()),
                 );
+                report.target(if draft.mode.read_only() {
+                    Repair::Worker(index, AssignmentField::Account)
+                } else {
+                    Repair::Codex
+                });
             }
         }
         report.add(
@@ -449,12 +632,27 @@ pub(crate) fn run(
                 .into()
         }) {
             report.pins.providers.insert(provider, pinned);
+        } else {
+            report.target(Repair::Provider(provider));
         }
     }
     let (used, queued) = state.usage(project.id);
-    let free = (project.limit() as usize)
-        .saturating_sub(used)
-        .min((GLOBAL_LIMIT as usize).saturating_sub(state.occupied()));
+    if draft.token_budget.is_some() && report.configs.len() == draft.work.len() {
+        match crate::budget::review(draft, &report.configs) {
+            Ok((enough, text)) => report.add(
+                "Token budget",
+                if enough {
+                    Outcome::Passed
+                } else {
+                    Outcome::Warning
+                },
+                text,
+            ),
+            Err(error) => report.add("Token budget", Outcome::Failed, format!("{error:#}")),
+        }
+    }
+    let tokens = crate::budget::needs(draft, &report.configs).unwrap_or_default();
+    let first_round = state.capacity(project.id)?.first_round(draft, &tokens)?;
     let levels = draft.levels()?;
     let first = levels.iter().filter(|level| **level == 0).count();
     let waiting = levels.len() - first;
@@ -484,9 +682,20 @@ pub(crate) fn run(
             },
         );
     }
-    let start = first.min(free);
+    let start = first_round.starts.len();
     let admission = match draft.work.len() - start {
         0 => format!("{start} worker(s) can start now"),
+        wait if draft.attempt_limit.is_some()
+            || draft.token_budget.is_some()
+            || draft
+                .work
+                .iter()
+                .any(|w| !w.assignment.exclusive.is_empty()) =>
+        {
+            format!(
+                "{start} can start now. {wait} will wait for dependencies, resources, capacity or an approved allowance"
+            )
+        }
         wait if waiting > 0 => {
             format!("{start} can start now. {wait} will wait for a slot or earlier work")
         }
@@ -538,5 +747,32 @@ pub(crate) fn verify(config: &Resolved, mode: RunMode, scenario: Scenario) -> Re
         }
         CODEX => codex::validate(config, mode, scenario),
         other => anyhow::bail!("Adapter {other} is unavailable in this build"),
+    }
+}
+
+/// Who creates each planned input of an item, and who checks it.
+fn planned_inputs(report: &mut Report, draft: &Draft, project: &Project, item: usize) {
+    for file in &draft.work[item].assignment.planned {
+        let name = format!("Worker {} · Planned input", item + 1);
+        let from = draft.producers(item, file);
+        let items: Vec<_> = from.iter().map(|n| (n + 1).to_string()).collect();
+        let by = format!("{file} · Created by item {}", items.join(" or "));
+        let checked = (draft.criteria.iter())
+            .any(|c| c.verifier.is_some() && c.owner.is_some_and(|owner| from.contains(&owner)));
+        if project.root.join(file).exists() {
+            report.add(
+                name,
+                Outcome::Warning,
+                format!("{by}. The project already has this file. The item waits until earlier work changes it"),
+            );
+        } else if !checked {
+            report.add(
+                name,
+                Outcome::Warning,
+                format!("{by}. Nobody checks a result of that work before it is used"),
+            );
+        } else {
+            report.add(name, Outcome::Passed, by);
+        }
     }
 }

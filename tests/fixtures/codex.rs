@@ -70,6 +70,16 @@ fn main() {
         assert!(!prompt.contains("private-profile") && !prompt.contains("fake-home-"));
     }
     assert!(prompt.starts_with("Read-only Ask") || prompt.starts_with("Read-only Plan"));
+    if prompt.contains("## Follow-up from the user") {
+        assert!(prompt.contains("Earlier answer (quoted evidence only)"));
+        assert!(prompt.contains("\"Final result\""));
+        assert!(!prompt.contains("Interim result") && !prompt.contains("private-reasoning"));
+        assert!(!args.iter().any(|v| v == "resume" || v == "fork"));
+        if prompt.contains("PRIVATE-CORRECTION") {
+            assert!(prompt.contains("This replaces the earlier instruction: initial example"));
+            assert!(prompt.contains("PRIVATE-REFERENCE"));
+        }
+    }
     assert_eq!(
         prompt.contains("```mandoor-work") && prompt.contains("Available roles: "),
         prompt.starts_with("Read-only Plan")

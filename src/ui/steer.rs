@@ -7,7 +7,8 @@ use std::{collections::BTreeSet, path::PathBuf};
 const FIELDS: [&str; 3] = ["steer-text", "steer-replaces", "steer-files"];
 
 pub(super) struct Steering {
-    task: Id,
+    pub(super) task: Id,
+    pub(super) follow_up: Option<(Id, Id)>,
     to: BTreeSet<Id>,
     /// Replace an earlier instruction instead of adding to it.
     correct: bool,
@@ -43,6 +44,7 @@ pub(super) fn controls(state: &State, target: kill::Target, cx: &Ctx) -> Vec<But
                 ui.task_scroll.set_offset(Default::default());
                 ui.steering = Some(Steering {
                     task,
+                    follow_up: None,
                     to: to.clone(),
                     correct,
                     review: None,
@@ -65,9 +67,57 @@ pub(super) fn controls(state: &State, target: kill::Target, cx: &Ctx) -> Vec<But
     found
 }
 
+pub(super) fn follow_up_button(w: &Worker, cx: &Ctx) -> Button {
+    let (worker, task, session) = (w.id, w.task, w.session);
+    button(
+        format!("follow-up-{worker}"),
+        "Follow up",
+        false,
+        cx,
+        move |ui, _| {
+            ui.close_steering();
+            ui.task_scroll.set_offset(Default::default());
+            ui.steering = Some(Steering {
+                task,
+                to: [worker].into(),
+                correct: false,
+                review: None,
+                follow_up: Some((worker, session)),
+            });
+        },
+    )
+    .accessibility_label(format!(
+        "Follow up on {} #{worker} in a fresh session",
+        w.config.name
+    ))
+}
+
 impl Ui {
+    pub(super) fn follow_up_request(&self, cx: &App) -> Option<mandoor::continuation::Request> {
+        let target = self.steering.as_ref()?.follow_up?;
+        Some(self.continuation(target, self.update_draft(cx).ok()?, cx))
+    }
+    fn continuation(
+        &self,
+        (worker, session): (Id, Id),
+        draft: Draft,
+        cx: &App,
+    ) -> mandoor::continuation::Request {
+        mandoor::continuation::Request {
+            worker,
+            session,
+            text: draft.text,
+            replaces: self.val("steer-replaces", cx),
+            references: draft.references,
+        }
+    }
+
     pub(super) fn close_steering(&mut self) {
         self.steering = None;
+        self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
+        self.pending_attachments = 0;
+        self.attachments.clear();
+        self.mentions = Default::default();
         for key in FIELDS {
             self.fields.remove(key);
         }
@@ -86,9 +136,32 @@ impl Ui {
     pub(super) fn has_reviewed_update(&self) -> bool {
         self.steering.as_ref().is_some_and(|s| s.review.is_some())
     }
-    fn update_draft(&self, cx: &App) -> Option<Draft> {
-        let open = self.steering.as_ref()?;
-        Some(Draft {
+    fn update_draft(&self, cx: &App) -> Result<Draft> {
+        let open = self
+            .steering
+            .as_ref()
+            .context("The update editor is closed")?;
+        ensure!(
+            self.pending_attachments == 0,
+            "Wait for the attachments to finish copying."
+        );
+        ensure!(
+            open.follow_up.is_none() || self.attachments.is_empty(),
+            "Follow-ups accept project references only."
+        );
+        let mut references = self.references(cx)?;
+        for path in self
+            .val("steer-files", cx)
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            if !references.contains(&path) {
+                references.push(path);
+            }
+        }
+        Ok(Draft {
             task: open.task,
             workers: open.to.iter().copied().collect(),
             replaces: if open.correct {
@@ -97,18 +170,16 @@ impl Ui {
                 String::new()
             },
             text: self.val("steer-text", cx),
-            references: self
-                .val("steer-files", cx)
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect(),
+            attachments: self.attachments.clone(),
+            references,
         })
     }
     /// Recipients that fit the text so far. Only the button selects them.
     fn suggested(&self, chosen: &BTreeSet<Id>, cx: &Ctx) -> Option<Div> {
-        let found = self.view.state.suggest_recipients(&self.update_draft(cx)?);
+        let found = self
+            .view
+            .state
+            .suggest_recipients(&self.update_draft(cx).ok()?);
         let to: BTreeSet<Id> = found.iter().map(|(id, _)| *id).collect();
         if to.is_empty() || to == *chosen {
             return None;
@@ -147,11 +218,15 @@ impl Ui {
         cx: &mut Ctx,
     ) -> Option<Div> {
         let open = self.steering.as_ref().filter(|s| s.task == task)?;
+        let fresh = open.follow_up;
         let correct = open.correct;
         let chosen = open.to.clone();
         let review = open.review.clone();
         let mut to = row().flex_wrap();
         for id in &self.view.state.tasks[&task].workers {
+            if fresh.is_some() {
+                break;
+            }
             let Some(w) = self.view.state.workers.get(id).filter(|w| w.can_steer()) else {
                 continue;
             };
@@ -173,28 +248,35 @@ impl Ui {
             ));
         }
         let mut body = panel(cx)
-            .child(heading(if correct { "Steer" } else { "Add Context" }))
-            .child(hint(
-                "Choose who receives it. Workers that start later never get it by themselves.",
-                cx,
-            ))
+            .child(heading(if let Some((worker, _)) = fresh {
+                format!("Follow up on worker #{worker}")
+            } else if correct { "Steer".into() } else { "Add Context".into() }))
+            .child(hint(if fresh.is_some() {
+                "Review the earlier answer and your update before sending a new read-only prompt. This uses model quota."
+            } else {
+                "Choose who receives it. Workers that start later never get it by themselves."
+            }, cx).whitespace_normal())
             .child(to)
-            .child(self.field(
-                "steer-text",
-                if correct {
+            .child(self.reference_field(
+                if fresh.is_some() {
+                    "What should the new session cover?"
+                } else if correct {
                     "What should they do instead?"
                 } else {
                     "What should they know?"
                 },
                 "",
-                true,
                 window,
                 cx,
             ));
-        if correct {
+        if correct || fresh.is_some() {
             body = body.child(self.field(
                 "steer-replaces",
-                "Which instruction does this replace?",
+                if correct {
+                    "Which instruction does this replace?"
+                } else {
+                    "Earlier instruction to replace (optional)"
+                },
                 "",
                 false,
                 window,
@@ -204,13 +286,16 @@ impl Ui {
         body = body
             .child(self.field(
                 "steer-files",
-                "Project files, separated by commas (optional)",
+                "Use @ in the message or list project files here, separated by commas",
                 "",
                 false,
                 window,
                 cx,
             ))
-            .children(self.suggested(&chosen, cx))
+            .when(fresh.is_none(), |d| {
+                d.child(self.attachment_row(cx))
+                    .children(self.suggested(&chosen, cx))
+            })
             .child(
                 row()
                     .child(button("steer-close", "Close", false, cx, |ui, _| {
@@ -218,13 +303,27 @@ impl Ui {
                     }))
                     .child(button(
                         "steer-review",
-                        "Review update",
+                        if fresh.is_some() {
+                            "Review follow-up"
+                        } else {
+                            "Review update"
+                        },
                         review.is_none(),
                         cx,
                         move |ui, cx| {
-                            let Some(draft) = ui.update_draft(cx) else {
-                                return;
+                            let draft = match ui.update_draft(cx) {
+                                Ok(draft) => draft,
+                                Err(error) => {
+                                    ui.error = Some(error.to_string());
+                                    return;
+                                }
                             };
+                            if let Some(target) = ui.steering.as_ref().and_then(|s| s.follow_up) {
+                                ui.send(Cmd::ReviewContinuation(
+                                    ui.continuation(target, draft, cx),
+                                ));
+                                return;
+                            }
                             if correct && draft.replaces.trim().is_empty() {
                                 ui.error = Some("Name the instruction that this replaces".into());
                                 return;
@@ -250,6 +349,7 @@ impl Ui {
                     "Each gets exactly this text in its current session, before its next step.",
                     cx,
                 ))
+                .children(self.attached(&review.draft.attachments, cx))
                 .child(review.message.clone())
                 .child(row().child(button(
                     "steer-send",
@@ -258,7 +358,7 @@ impl Ui {
                     cx,
                     move |ui, cx| {
                         // Later edits are not in the reviewed text.
-                        if ui.update_draft(cx).as_ref() != Some(&review.draft) {
+                        if ui.update_draft(cx).ok().as_ref() != Some(&review.draft) {
                             if let Some(open) = &mut ui.steering {
                                 open.review = None;
                             }
@@ -288,11 +388,16 @@ impl Ui {
             } else {
                 "Context"
             };
-            body = body.child(format!("{kind} #{} · {text}", update.id));
+            body = body
+                .child(format!("{kind} #{} · {text}", update.id))
+                .children(self.attached(&update.attachments, cx));
             for d in &update.deliveries {
                 let (note, trouble) = match d.receipt {
                     Receipt::Queued => (" · before its next step", false),
                     Receipt::Failed => (" · the worker ended first", true),
+                    Receipt::AttachmentUnavailable => {
+                        (" · file missing or changed, attach it again", true)
+                    }
                     Receipt::Unconfirmed => {
                         (" · the receipt was lost, and it is not sent again", true)
                     }

@@ -34,6 +34,18 @@ impl Ui {
         }
         self.send(Cmd::Memory(project));
     }
+    /// Mandoor words the recorded result. The user edits and saves it.
+    pub(super) fn draft_note(&mut self, task: Id) {
+        let state = &self.view.state;
+        let Some(task) = state.tasks.get(&task) else {
+            return;
+        };
+        if let Some(note) = memory::draft(state, task) {
+            self.open_memory(task.project, note.task);
+            let files = std::mem::take(&mut self.memory.form.files);
+            self.edit_note(Note { files, ..note });
+        }
+    }
     /// Keep the newest answer for the page or prompt it belongs to.
     pub(super) fn receive_memory(
         &mut self,
@@ -135,6 +147,16 @@ impl Ui {
                 window,
                 cx,
             ));
+        let known: Vec<_> = (self.memory.list.iter())
+            .filter(|n| form.id.is_none() && form.task.is_some() && n.entry.task == form.task)
+            .map(|n| format!("#{}", n.entry.id))
+            .collect();
+        if !known.is_empty() {
+            editor = editor.child(hint(
+                format!("Already saved from this task: {}", known.join(", ")),
+                cx,
+            ));
+        }
         let mut actions = row().child(button(
             "save-note",
             if form.id.is_some() {
@@ -382,11 +404,12 @@ impl Ui {
 /// Every word must appear somewhere in the note, in any order.
 fn matches(entry: &Entry, wanted: &str) -> bool {
     let mut text = format!(
-        "{} {} {} #{}",
+        "{} {} {} #{} {}",
         entry.kind.label(),
         entry.text,
         entry.why,
-        entry.id
+        entry.id,
+        entry.revision.as_deref().unwrap_or_default()
     );
     for file in &entry.files {
         text.push(' ');
@@ -397,10 +420,13 @@ fn matches(entry: &Entry, wanted: &str) -> bool {
 }
 
 fn note_text(entry: &Entry, stale: &[std::path::PathBuf], cx: &Ctx) -> Div {
-    let source = match entry.task {
+    let mut source = match entry.task {
         Some(task) => format!("Task #{task}"),
         None => "Added by you".into(),
     };
+    if let Some(commit) = &entry.revision {
+        source.push_str(&format!(" · Commit {commit:.12}"));
+    }
     let files: Vec<_> = entry
         .files
         .iter()
@@ -444,6 +470,7 @@ mod tests {
             text: "Invoices keep their original currency".into(),
             why: "Finance confirmed it".into(),
             task: None,
+            revision: None,
             saved: 0,
             files: vec![memory::File {
                 path: "docs/billing.md".into(),

@@ -1,8 +1,9 @@
 //! The runtime is the single writer. A transaction publishes events only after durable storage.
 use crate::{
     attachments::{Attachment, MAX_COUNT},
+    base_check::{BaseChange, BaseCheck},
     config::*,
-    worktree::Repository,
+    worktree::{Failure, Repository},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,19 @@ impl RunMode {
 }
 #[derive(PartialEq, Eq, Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_version: Option<Id>,
+    /// Optional task-wide allowance. A queued worker has spent nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_limit: Option<u16>,
+    /// Optional tokens that all workers share. A planning limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    /// The user's choice. None follows the limit of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<crate::autonomy::Level>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::Stamp>,
     #[serde(default)]
     pub mode: RunMode,
     pub project: Id,
@@ -244,10 +258,55 @@ impl Draft {
             (1..=64).contains(&self.work.len()),
             "Select 1 to 64 worker instances"
         );
+        self.validate_editor()?;
+        (0..self.work.len()).try_for_each(|item| self.check_planned(item))
+    }
+    /// Every planned input needs an earlier item that may create it.
+    pub(crate) fn check_planned(&self, item: usize) -> Result<()> {
+        let planned = &self.work[item].assignment.planned;
+        crate::worktree::check_scope(planned)
+            .with_context(|| format!("Planned inputs of item {}", item + 1))?;
+        if let Some(file) = planned.iter().find(|f| self.producers(item, f).is_empty()) {
+            bail!(
+                "Item {} needs {file}, but it waits for no item that may create it. Let an earlier item write this path, or use an existing file as a reference",
+                item + 1
+            );
+        }
+        Ok(())
+    }
+    /// Every item that ends before this one starts.
+    pub(crate) fn earlier(&self, item: usize) -> Vec<usize> {
+        upstream(&self.order(), item).into_iter().collect()
+    }
+    /// Earlier items that may write this planned input.
+    pub(crate) fn producers(&self, item: usize, file: &str) -> Vec<usize> {
+        let file = [file.to_owned()];
+        (upstream(&self.order(), item).into_iter())
+            .filter(|n| self.work[*n].scenario.edits())
+            .filter(|n| crate::worktree::outside(&self.work[*n].scope, &file).is_empty())
+            .collect()
+    }
+    pub(crate) fn validate_editor(&self) -> Result<()> {
+        ensure!(self.work.len() <= 64, "Select at most 64 worker instances");
         for (i, job) in self.work.iter().enumerate() {
+            job.assignment
+                .check_resources(self.mode)
+                .with_context(|| format!("Resources of item {}", i + 1))?;
             crate::worktree::check_scope(&job.scope)
                 .with_context(|| format!("Write scope of worker {}", i + 1))?;
+            crate::worktree::check_scope(&job.assignment.planned)
+                .with_context(|| format!("Planned inputs of item {}", i + 1))?;
         }
+        ensure!(
+            self.attempt_limit
+                .is_none_or(|limit| self.mode == RunMode::Task && (1..=100).contains(&limit)),
+            "Set the Task attempt limit from 1 to 100 or leave it blank"
+        );
+        ensure!(
+            self.token_budget.is_none() || self.mode == RunMode::Task,
+            "Token budgets are available for Task only"
+        );
+        crate::budget::check(self.token_budget)?;
         let levels = self.levels()?;
         ensure!(
             self.mode == RunMode::Task || levels.iter().all(|level| *level == 0),
@@ -286,6 +345,9 @@ pub struct Request {
     pub options: Vec<String>,
     pub created: u64,
     pub expires: Option<u64>,
+    /// What the agent stated about an action that needs approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::disclosure::Effects>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Answer {
@@ -487,6 +549,9 @@ pub struct Combined {
     /// The reviewed command that must pass after each merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// The same command on the base, after it failed on combined work.
+    #[serde(default, skip_serializing_if = "BaseCheck::unused")]
+    pub base_check: BaseCheck,
     #[serde(default)]
     pub place: Place,
 }
@@ -495,7 +560,7 @@ impl Workspace {
         !self.unexpected.is_empty() && !self.accepted && !self.merged
     }
 }
-fn commit_id(id: &str) -> bool {
+pub(crate) fn commit_id(id: &str) -> bool {
     id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -508,6 +573,13 @@ pub struct GitReview {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worker {
+    /// Resolved once, at dispatch. Replaying the same events restores the same versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<crate::criteria::Input>,
+    /// Rebuilt from the event order. A simulated finding cannot inherit a
+    /// newer commit just because another branch merged during the check.
+    #[serde(skip)]
+    pub(crate) started_at_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<GitReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +597,15 @@ pub struct Worker {
     pub checkpoint: Option<crate::handoff::Checkpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsage>,
+    /// Taken from the token budget at its start, until the report arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<u64>,
+    /// The user allowed this start. Only an assisted task asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_approved: bool,
+    /// The check that kept this work out of the combined branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_check: Option<Box<Failure>>,
     #[serde(default)]
     pub backend_session: Option<String>,
     #[serde(default)]
@@ -568,7 +649,38 @@ pub struct Worker {
 fn first_stage(stage: &u8) -> bool {
     *stage == 0
 }
+impl Assignment {
+    pub(crate) fn check_resources(&self, mode: RunMode) -> Result<()> {
+        ensure!(
+            self.exclusive.is_empty() || mode == RunMode::Task,
+            "Exclusive resources are available in Task only"
+        );
+        for (index, resource) in self.exclusive.iter().enumerate() {
+            ensure!(
+                valid_id(resource),
+                "Use a resource ID with up to 96 lowercase letters, digits, hyphens or underscores"
+            );
+            ensure!(
+                !self.exclusive[..index].contains(resource),
+                "Duplicate resource {resource}"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Worker {
+    pub fn exclusive(&self) -> &[String] {
+        self.assignment
+            .as_ref()
+            .map_or(&[], |a| a.exclusive.as_slice())
+    }
+
+    /// An interrupted owner still owns its reservations. A merge check
+    /// can outlive the session that submitted it.
+    pub fn reserves_resources(&self) -> bool {
+        self.occupies_slot() || self.merging() || self.needs_consent()
+    }
     pub(crate) fn queued(
         id: Id,
         task: Id,
@@ -578,6 +690,8 @@ impl Worker {
         at: u64,
     ) -> Self {
         Self {
+            started_at_revision: None,
+            inputs: vec![],
             hold: None,
             criteria: String::new(),
             checkpoint: None,
@@ -587,6 +701,9 @@ impl Worker {
             workspace: None,
             delegated: None,
             token_usage: None,
+            reserved: None,
+            start_approved: false,
+            failed_check: None,
             backend_session: None,
             backend_pid: None,
             backend_birth: None,
@@ -691,6 +808,23 @@ impl Worker {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_version: Option<Id>,
+    /// Optional task-wide allowance. A queued worker has spent nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_limit: Option<u16>,
+    /// Optional tokens that all workers share. A planning limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    /// The level when the task started. Later settings do not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<crate::autonomy::Level>,
+    /// The preset that its first plan came from. Older tasks do not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// Rebuilt from Queued → Starting transitions on replay.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub attempts: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mock_reply_timeout_seconds: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_replacement: Option<Id>,
@@ -737,7 +871,15 @@ pub struct Task {
     pub workers: Vec<Id>,
     pub created: u64,
 }
+fn zero(n: &u16) -> bool {
+    *n == 0
+}
+
 impl Task {
+    pub fn at_limit(&self) -> bool {
+        self.attempt_limit
+            .is_some_and(|limit| self.attempts >= limit)
+    }
     pub fn proposer(&self) -> Option<Id> {
         self.plan_replacement
             .or_else(|| self.workers.first().copied())
@@ -819,10 +961,26 @@ pub enum Change {
     HandedOff(Box<crate::handoff::Offer>, Reason),
     /// One reviewed replacement. The old and new identities change atomically.
     AccountSwitched(Id, Option<String>, Reason),
+    /// A new read-only session, explicitly linked to the completed answer.
+    Continued(Id, Box<crate::continuation::FollowUp>, Reason),
     Workspace(Id, Workspace),
     /// This worker's commits are part of the combined branch's new tip.
     Combined(Id, String),
     CombinedPlace(Id, Place),
+    AttemptApproved(Id, u16),
+    /// Together with the start that it pays for.
+    TokensReserved(Id, u64),
+    TokensReported(Id, TokenUsage),
+    /// The budget before and after.
+    BudgetRaised(Id, u64, u64),
+    /// The user allowed the start of one waiting item.
+    StartApproved(Id),
+    /// Level 4 repeats work whose project check failed.
+    Corrected(Id, Box<Resolved>, Reason),
+    /// Saved together with the blocked merge.
+    CheckFailed(Id, Failure),
+    BaseCheck(Id, BaseChange),
+    DraftSaved(crate::drafts::Revision),
 }
 /// A merge selection or wait belongs to the journal write that caused it.
 /// Earlier journals have no such note and keep their original timeline.
@@ -842,6 +1000,8 @@ pub struct Event {
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drafts: BTreeMap<Id, crate::drafts::Revision>,
     pub revision: Id,
     pub projects: BTreeMap<Id, Project>,
     pub tasks: BTreeMap<Id, Task>,
@@ -857,6 +1017,8 @@ impl Change {
             | Self::Reassigned(id, _, _, reason)
             | Self::Restarted(id, _, _, reason)
             | Self::Returned(id, _, _, reason)
+            | Self::Corrected(id, _, reason)
+            | Self::Continued(id, _, reason)
             | Self::AccountSwitched(id, _, reason) => Some((id, reason)),
             Self::HandedOff(offer, reason) => Some((&offer.worker, reason)),
             _ => None,
@@ -873,8 +1035,55 @@ impl State {
         }
         self.merge_owner(w).filter(|owner| *owner != w.id)
     }
+    pub fn resource_wait(&self, resources: &[String]) -> Option<String> {
+        if resources.is_empty() {
+            return None;
+        }
+        self.workers
+            .values()
+            .filter(|w| w.reserves_resources())
+            .find_map(|w| {
+                resources
+                    .iter()
+                    .find(|r| w.exclusive().contains(r))
+                    .map(|resource| {
+                        format!(
+                            "Waiting for {resource} · held by {} #{} in task #{} ({})",
+                            w.config.name,
+                            w.id,
+                            w.task,
+                            self.display_status(w).label()
+                        )
+                    })
+            })
+    }
+    pub fn needs_attempt(&self, w: &Worker) -> bool {
+        self.tasks.get(&w.task).is_some_and(Task::at_limit) && self.only_allowance_missing(w)
+    }
+    /// Waits for the user to allow its start, another attempt or more tokens.
+    pub fn needs_allowance(&self, w: &Worker) -> bool {
+        self.needs_attempt(w) || self.needs_tokens(w).is_some() || self.needs_start(w)
+    }
+    /// Nothing but a limit of the task holds this worker.
+    pub(crate) fn only_allowance_missing(&self, w: &Worker) -> bool {
+        w.status() == Status::Queued
+            && w.hold.is_none()
+            && w.replaced_by.is_none()
+            && !w.dropped
+            && self.resource_wait(w.exclusive()).is_none()
+            && self.waits_for(w).is_empty()
+            && self.inputs(w).is_ok()
+            && self.missing_input(w).is_none()
+    }
+    pub fn awaiting_attempt(&self, task: &Task) -> bool {
+        task.at_limit() && self.members(task).any(|w| self.needs_attempt(w))
+    }
     pub fn display_status(&self, w: &Worker) -> Status {
-        if self.waiting_for_merge(w).is_some() {
+        if self.repeated_failure(w).is_some() {
+            Status::WaitingInput
+        } else if self.needs_allowance(w) {
+            Status::WaitingApproval
+        } else if self.waiting_for_merge(w).is_some() {
             Status::Queued
         } else {
             w.result_status()
@@ -907,6 +1116,20 @@ impl State {
             .filter_map(|id| self.workers.get(id))
             .filter(|w| w.replaced_by.is_none() && !w.dropped)
     }
+    /// The first planned input that no combined result of this task contains.
+    pub fn missing_input<'a>(&self, worker: &'a Worker) -> Option<&'a str> {
+        let planned = &worker.assignment.as_ref()?.planned;
+        let task = self.tasks.get(&worker.task)?;
+        let created = |file: &String| {
+            (self.members(task))
+                .filter_map(|w| w.workspace.as_ref())
+                .any(|w| w.merged && w.files.contains(file))
+        };
+        planned
+            .iter()
+            .find(|file| !created(file))
+            .map(String::as_str)
+    }
     /// The workers this one waits for, in assignment order.
     pub fn after(&self, worker: &Worker) -> Vec<&Worker> {
         self.tasks
@@ -916,8 +1139,8 @@ impl State {
             .filter(|w| worker.after.contains(&w.id) || w.stage < worker.stage)
             .collect()
     }
-    /// Final read-only checks depend on every actual edit, possibly through
-    /// intermediate work. Independent readers may run before a branch exists.
+    /// Final read-only checks depend on every edit. A named verifier can
+    /// also check an intermediate result once its upstream branch exists.
     pub fn review_tip(&self, w: &Worker) -> Option<&str> {
         let task = self.tasks.get(&w.task)?;
         let combined = task.combined.as_ref()?;
@@ -930,6 +1153,14 @@ impl State {
             if sources.insert(source.id) {
                 stack.extend(self.after(source));
             }
+        }
+        let verifies = task.criteria.iter().any(|c| {
+            c.verifier
+                .and_then(|id| self.latest(id))
+                .is_some_and(|v| v.id == w.id)
+        });
+        if verifies && sources.iter().any(|id| self.workers[id].scenario.edits()) {
+            return Some(&combined.tip);
         }
         let mut edits = self.members(task).filter(|m| m.scenario.edits()).peekable();
         (edits.peek().is_some() && edits.all(|m| sources.contains(&m.id)))
@@ -953,12 +1184,20 @@ impl State {
     /// Results that a worker builds on.
     pub fn handoffs(&self, worker: &Worker) -> Vec<&Worker> {
         let mut found = self.after(worker);
-        found.retain(|w| w.done());
+        found.retain(|w| w.done() && self.consumes(worker, w.id));
         found
     }
     /// Unfinished work that keeps this worker from starting.
     pub fn waits_for(&self, worker: &Worker) -> Vec<&Worker> {
         let mut found = self.after(worker);
+        // A previous intermediate may remain valid after a correction.
+        // Preserve the historical handoff list while waiting on any
+        // replacement authors that the verifier must still check.
+        for id in self.checked_owners(worker) {
+            if !found.iter().any(|w| w.id == id) {
+                found.push(&self.workers[&id]);
+            }
+        }
         found.retain(|w| !w.done());
         found
     }
@@ -1089,7 +1328,7 @@ impl State {
                 )
             })
             .collect();
-        let bytes = serde_json::to_vec(&(
+        let mut bytes = serde_json::to_vec(&(
             task.id,
             task.project,
             &task.description,
@@ -1097,6 +1336,13 @@ impl State {
             &task.combined.as_ref().map(|c| &c.tip),
             evidence,
         ))?;
+        if task.criteria.iter().any(|c| c.output.is_some()) {
+            let inputs = self
+                .members(task)
+                .map(|w| (w.id, &w.inputs))
+                .collect::<Vec<_>>();
+            serde_json::to_writer(&mut bytes, &(&task.criteria, inputs))?;
+        }
         Ok(Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1192,10 +1438,30 @@ impl State {
                     "Invalid project removal"
                 );
                 self.projects.remove(id);
+                self.drafts.retain(|_, d| d.project != *id);
+            }
+            Change::DraftSaved(info) => {
+                self.project(info.project)?;
+                self.drafts.insert(event.id, info.clone());
             }
             Change::Created(task, workers) => {
+                if let Some(version) = task.saved_version {
+                    self.check_version_owner(task.project, version)?;
+                    ensure!(
+                        task.mode == RunMode::Task && self.launched_draft(version).is_none(),
+                        "A saved draft can only be launched once"
+                    );
+                }
                 ensure!(
                     task.id == event.id
+                        && task.attempts == 0
+                        && task
+                            .attempt_limit
+                            .is_none_or(|n| task.mode == RunMode::Task && (1..=100).contains(&n))
+                        && task
+                            .token_budget
+                            .is_none_or(|n| task.mode == RunMode::Task
+                                && (1..=crate::budget::MAX).contains(&n))
                         && task.plan_replacement.is_none()
                         && !task.history_saved
                         && task.decision.is_none()
@@ -1205,6 +1471,7 @@ impl State {
                                 && c.merging.is_none()
                                 && c.tip == c.repository.base
                                 && c.place == Place::Open
+                                && c.base_check.unused()
                         })
                         && (!task.release || task.mode == RunMode::Task)
                         && self.projects.contains_key(&task.project)
@@ -1239,6 +1506,9 @@ impl State {
                     independent_review(&order, &writes)?;
                 }
                 for (index, w) in workers.iter().enumerate() {
+                    if let Some(a) = &w.assignment {
+                        a.check_resources(task.mode)?;
+                    }
                     let external = crate::providers::external(&w.config.adapter);
                     if external {
                         crate::preflight::verify(&w.config, task.mode, w.scenario)?;
@@ -1248,6 +1518,7 @@ impl State {
                             && w.project == task.project
                             && w.replaced_by.is_none()
                             && w.workspace.is_none()
+                            && w.inputs.is_empty()
                             && w.checkpoint.is_none()
                             && w.killed.is_none()
                             && w.review.is_none()
@@ -1265,6 +1536,8 @@ impl State {
                             && w.backend_session.is_none()
                             && w.backend_pid.is_none()
                             && w.token_usage.is_none()
+                            && w.reserved.is_none()
+                            && w.failed_check.is_none()
                             && w.status() == Status::Queued
                             && w.progress.step == 0
                             && w.progress.request.is_none()
@@ -1348,6 +1621,20 @@ impl State {
                         "Unexpected handoff sources"
                     );
                 }
+                let inputs = if p.status == Status::Starting {
+                    if !w.exclusive().is_empty() {
+                        if let Some(reason) = self.resource_wait(w.exclusive()) {
+                            bail!("{reason}");
+                        }
+                        if let Some(reason) = self.capacity(w.project)?.wait_reason() {
+                            bail!("{reason}");
+                        }
+                    }
+                    self.inputs(w)?
+                } else {
+                    vec![]
+                };
+                let unapproved = self.workers.get(id).is_some_and(|w| self.unapproved(w));
                 let w = self.workers.get_mut(id).context("Orphan worker event")?;
                 if let Some(record) = p.response {
                     record.validate(w, p.status, event.at)?;
@@ -1395,6 +1682,20 @@ impl State {
                     "Invalid pending request"
                 );
                 if p.status == Status::Starting {
+                    ensure!(!unapproved, "Nobody approved the start of this item");
+                    let task = self.tasks.get_mut(&w.task).context("Missing task")?;
+                    ensure!(
+                        !task.at_limit(),
+                        "This task needs approval for another attempt"
+                    );
+                    ensure!(
+                        task.token_budget.is_none() || w.reserved.is_some(),
+                        "This start has no token reservation"
+                    );
+                    task.attempts += 1;
+                    w.inputs = inputs;
+                    w.started_at_revision =
+                        self.tasks[&w.task].combined.as_ref().map(|c| c.tip.clone());
                     w.review = commit.map(|tip| GitReview {
                         commit: tip.into(),
                         submitted: None,
@@ -1520,6 +1821,8 @@ impl State {
             | Change::Reassigned(..)
             | Change::Restarted(..)
             | Change::Returned(..)
+            | Change::Corrected(..)
+            | Change::Continued(..)
             | Change::AccountSwitched(..)
             | Change::HandedOff(..) => {
                 let (id, reason) = event.change.replacement().context("Missing worker")?;
@@ -1546,8 +1849,14 @@ impl State {
                         "Account switch is no longer available"
                     );
                     Some(account)
+                } else if let Change::Continued(_, next, _) = &event.change {
+                    self.check_follow_up(old, next)?;
+                    None
                 } else if matches!(&event.change, Change::Returned(..)) {
                     self.check_returned(old)?;
+                    None
+                } else if matches!(&event.change, Change::Corrected(..)) {
+                    self.check_corrected(old)?;
                     None
                 } else {
                     let again = matches!(&event.change, Change::Restarted(..));
@@ -1556,14 +1865,23 @@ impl State {
                             self.can_restart(old)
                         } else {
                             self.can_retry(old)
+                                || (matches!(&event.change, Change::Retried(..))
+                                    && self.can_recheck(old))
                         },
                         "This attempt cannot be retried"
                     );
                     None
                 };
+                let hold = match &event.change {
+                    Change::Corrected(..) => self.hold_after(old, event.at),
+                    _ => old.hold,
+                };
                 let task = old.task;
                 let next = task * 100 + self.tasks[&task].workers.len() as Id;
                 let mut worker = Worker {
+                    hold,
+                    started_at_revision: None,
+                    inputs: vec![],
                     review: None,
                     id: next,
                     session: next,
@@ -1571,6 +1889,10 @@ impl State {
                     backend_pid: None,
                     backend_birth: None,
                     token_usage: None,
+                    reserved: None,
+                    // Only level 4 replaces work without the user.
+                    start_approved: true,
+                    failed_check: None,
                     // Retry simulated failures as transient. Never turn a
                     // declined or expired request into an implicit success.
                     scenario: match old.scenario {
@@ -1597,13 +1919,16 @@ impl State {
                         Change::Reassigned(_, _, config, _)
                         | Change::Restarted(_, _, config, _)
                         | Change::Returned(_, _, config, _) => config.clone(),
+                        Change::Continued(_, next, _) => next.config.clone(),
                         Change::HandedOff(offer, _) => offer.config.clone(),
+                        Change::Corrected(_, config, _) => (**config).clone(),
                         _ => old.config.clone(),
                     },
                     assignment: match &event.change {
                         Change::Reassigned(_, assignment, ..)
                         | Change::Restarted(_, assignment, ..)
                         | Change::Returned(_, assignment, ..) => Some(assignment.clone()),
+                        Change::Continued(_, next, _) => Some(next.assignment.clone()),
                         Change::HandedOff(offer, _) => Some(offer.assignment.clone()),
                         _ => old.assignment.clone(),
                     },
@@ -1648,7 +1973,10 @@ impl State {
                 old.progress.acknowledged = true;
                 self.workers.insert(next, worker);
                 let task = self.tasks.get_mut(&task).context("Missing task")?;
-                if switch.is_some() && task.mode == RunMode::Plan && task.proposer() == Some(*id) {
+                if (switch.is_some() || matches!(&event.change, Change::Continued(..)))
+                    && task.mode == RunMode::Plan
+                    && task.proposer() == Some(*id)
+                {
                     task.plan_replacement = Some(next);
                 }
                 task.workers.push(next);
@@ -1705,6 +2033,7 @@ impl State {
                 w.workspace = Some(next.clone());
             }
             Change::Combined(id, tip) => {
+                self.check_inputs(self.worker(*id)?)?;
                 let w = self.workers.get_mut(id).context("Missing worker")?;
                 let combined = self
                     .tasks
@@ -1762,6 +2091,25 @@ impl State {
                     self.unconfirmed.remove(id);
                 }
             }
+            Change::AttemptApproved(id, expected) => {
+                let task = self.tasks.get(id).context("Task not found")?;
+                ensure!(
+                    self.awaiting_attempt(task)
+                        && task.attempt_limit == Some(*expected)
+                        && *expected < 100,
+                    "The attempt limit or waiting work changed. Review the task again."
+                );
+                self.tasks
+                    .get_mut(id)
+                    .context("Task not found")?
+                    .attempt_limit = Some(expected + 1);
+            }
+            Change::TokensReserved(id, tokens) => self.apply_reserved(*id, *tokens)?,
+            Change::TokensReported(id, usage) => self.apply_reported(*id, usage)?,
+            Change::BudgetRaised(id, from, to) => self.apply_raise(*id, *from, *to)?,
+            Change::StartApproved(id) => self.apply_start(*id)?,
+            Change::CheckFailed(id, failure) => self.apply_failed_check(*id, failure)?,
+            Change::BaseCheck(task, change) => self.apply_base_check(*task, change)?,
             Change::Release(id, decision) => {
                 let task = self.tasks.get(id).context("Task not found")?;
                 ensure!(
@@ -1931,6 +2279,10 @@ impl Engine {
     ) -> Result<Vec<Resolved>> {
         let p = self.state.project(draft.project)?;
         draft.validate()?;
+        crate::autonomy::effective(p.autonomy, draft)?;
+        if let Some(stamp) = &draft.workflow {
+            stamp.check(p, c)?;
+        }
         draft.ready()?;
         let configs = draft
             .work
@@ -1941,10 +2293,10 @@ impl Engine {
                     .resolve(c, &job.assignment)?
                     .with_local_model(installations);
                 let mut config = draft.mode.restrict(config);
-                config
-                    .context
-                    .push_str(draft.memory.as_deref().unwrap_or_default());
-                config.context.push_str(&draft.criteria_for(item));
+                config.include_task(
+                    draft.memory.as_deref().unwrap_or_default(),
+                    &draft.criteria_for(item),
+                )?;
                 crate::preflight::verify(&config, draft.mode, job.scenario)?;
                 Ok(config)
             })
@@ -1971,6 +2323,16 @@ impl Engine {
             candidate == self.state.candidate(record)?,
             "The candidate changed. Review it again."
         );
+        if approved {
+            for w in self.state.members(record) {
+                self.state.check_inputs(w)?;
+            }
+            let pending = self.state.unverified_results(record);
+            ensure!(
+                pending.is_empty(),
+                "Results {pending:?} need a current independent check before approval."
+            );
+        }
         if approved && let Some(combined) = &record.combined {
             let missing = self.state.missing_reviews(record);
             ensure!(
@@ -1999,6 +2361,10 @@ impl Engine {
         expected: Option<&[Resolved]>,
         pins: crate::providers::Pins,
     ) -> Result<Id> {
+        ensure!(
+            draft.saved_version.is_none() || expected.is_some(),
+            "Saved drafts require a fresh review"
+        );
         let configs = self.resolve(c, &draft, &pins.installations())?;
         if let Some(external) = configs
             .iter()
@@ -2025,6 +2391,8 @@ impl Engine {
         );
         let sources = crate::proposal::sources(&self.state, &draft)?;
         let id = self.state.revision + 1;
+        let limit = self.state.project(draft.project)?.autonomy;
+        let autonomy = crate::autonomy::effective(limit, &draft).map(Some)?;
         let mut members = vec![];
         let names: Vec<_> = configs.iter().map(|r| r.name.clone()).collect();
         let criteria = draft.assigned(id * 100);
@@ -2069,6 +2437,12 @@ impl Engine {
         }
         let project = self.state.project(draft.project)?;
         let task = Task {
+            saved_version: draft.saved_version,
+            attempt_limit: draft.attempt_limit,
+            token_budget: draft.token_budget,
+            autonomy,
+            workflow: draft.workflow.as_ref().map(|stamp| stamp.id().into()),
+            attempts: 0,
             updates: vec![],
             criteria,
             verdicts: vec![],
@@ -2088,6 +2462,7 @@ impl Engine {
                 tip: repository.base.clone(),
                 repository,
                 check: project.check.clone(),
+                base_check: BaseCheck::default(),
                 place: Place::Open,
             }),
             roles: if draft.mode == RunMode::Plan {
@@ -2173,8 +2548,7 @@ impl Engine {
         assignment.model = None;
         let task = &self.state.tasks[&w.task];
         let mut config = self.state.project(w.project)?.resolve(c, &assignment)?;
-        config.context.push_str(&task.memory);
-        config.context.push_str(&w.criteria);
+        config.include_task(&task.memory, &w.criteria)?;
         let mode = task.mode;
         crate::preflight::verify(&config, mode, w.scenario)?;
         // The user reviewed these permissions, and release rules rely on them.
@@ -2196,6 +2570,9 @@ impl Engine {
         let w = self.state.worker(id)?;
         let blocked = w.workspace.as_ref().and_then(|w| w.blocked.as_ref());
         let why = match blocked {
+            _ if self.state.can_recheck(w) => {
+                "The earlier check covered a different combined revision".into()
+            }
             _ if w.needs_consent() => {
                 "The earlier work changed files outside its write scope".into()
             }
@@ -2234,6 +2611,7 @@ impl Engine {
                 options: Vec::new(),
                 created: now,
                 expires: None,
+                effects: None,
             };
             self.transition_because(
                 target,
@@ -2250,6 +2628,8 @@ impl Engine {
         Ok(())
     }
     pub fn schedule(&mut self, now: u64) -> Result<()> {
+        self.report_simulated(now)?;
+        self.correct(now)?;
         let waiting: Vec<_> = self
             .state
             .workers
@@ -2266,7 +2646,9 @@ impl Engine {
     fn admit(&mut self, id: Id, project: Id, now: u64) -> Result<()> {
         let w = &self.state.workers[&id];
         let dependencies = self.state.waits_for(w);
-        let why = if w.hold.is_some() {
+        let why = if self.state.repeated_failure(w).is_some() {
+            Some("The project check failed twice in the same way. Change the instructions, resume or cancel".into())
+        } else if w.hold.is_some() {
             Some("You paused it".into())
         } else if let Some(blocker) = self.state.blocker(w) {
             Some(format!(
@@ -2280,14 +2662,22 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("Waiting for the results of {names}"))
-        } else if self.state.occupied() >= GLOBAL_LIMIT as usize {
+        } else if let Err(error) = self.state.inputs(w) {
+            Some(error.to_string())
+        } else if let Some(file) = self.state.missing_input(w) {
             Some(format!(
-                "All {GLOBAL_LIMIT} Mandoor worker slots are in use"
+                "Earlier work finished without creating {file}. Retry the item that should create it or cancel this one"
             ))
+        } else if let Some(wait) = self.state.resource_wait(w.exclusive()) {
+            Some(wait)
+        } else if self.state.unapproved(w) {
+            Some("Approve the start of this item to continue".into())
+        } else if self.state.tasks[&w.task].at_limit() {
+            Some("Attempt limit reached. Approve another attempt in the task to continue".into())
+        } else if let Err(short) = self.state.reservation(w) {
+            Some(short.reason())
         } else {
-            let limit = self.state.project(project)?.limit();
-            (self.state.usage(project).0 >= limit as usize)
-                .then(|| format!("No free slot in this project (Max Workers · {limit})"))
+            self.state.capacity(project)?.wait_reason()
         };
         if let Some(why) = why {
             if w.progress.reason.as_ref().is_none_or(|r| r.text != why) {
@@ -2295,6 +2685,10 @@ impl Engine {
             }
             return Ok(());
         }
+        if let Ok(Some(tokens)) = self.state.reservation(w) {
+            self.record(now, Change::TokensReserved(id, tokens))?;
+        }
+        let w = &self.state.workers[&id];
         if w.scenario.edits() {
             // Save where the worktree starts before anything is created.
             let combined = self.state.tasks[&w.task].combined.as_ref();
@@ -2333,6 +2727,11 @@ impl Engine {
             "A slot became free".into()
         } else {
             "It waits for no other work and a slot is free".into()
+        };
+        let why = if w.exclusive().is_empty() {
+            why
+        } else {
+            format!("{why}. Reserved {}", w.exclusive().join(", "))
         };
         let mut reason = Reason::new(Author::Rule, why);
         reason.received_from = received.iter().map(|source| source.id).collect();

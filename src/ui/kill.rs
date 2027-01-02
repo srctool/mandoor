@@ -73,6 +73,7 @@ impl Ui {
                     "Open requests close without approval, and unfinished results are not used. Files stay in their worktrees. Actions that already ran cannot be undone.",
                     cx,
                 ))
+                .children(self.approved_actions(task, |id| worker.is_none_or(|w| w == id), cx))
                 .child(
                     row()
                         .child(button("kill-back", "Keep working", false, cx, |ui, _| {
@@ -84,6 +85,22 @@ impl Ui {
                         })),
                 ),
         )
+    }
+    /// What may already have happened outside of Mandoor.
+    fn approved_actions(&self, task: Id, of: impl Fn(Id) -> bool, cx: &Ctx) -> Option<Div> {
+        let mut found = self.timeline.approved(task)?;
+        found.retain(|(worker, _)| of(*worker));
+        (!found.is_empty()).then(|| {
+            col()
+                .gap_1()
+                .child(
+                    hint("You approved these actions. They may have run, and a kill cannot undo them:", cx)
+                        .text_color(cx.theme().warning),
+                )
+                .children(found.into_iter().map(|(worker, text)| {
+                    hint(format!("#{worker} · {text}"), cx).whitespace_normal()
+                }))
+        })
     }
     /// After a confirmed kill: why it happened, and how to start again.
     pub(super) fn after_kill(
@@ -144,6 +161,8 @@ impl Ui {
                     })
                 },
             )));
+        let killed = |id| (self.view.state.workers.get(&id)).is_some_and(|w| w.killed.is_some());
+        body = body.children(self.approved_actions(id, killed, cx));
         if discardable {
             body = body.child(self.killed_changes(id, cx));
         }

@@ -2,6 +2,7 @@
 //! Only the prompt and resolved context cross the process boundary.
 use crate::{
     accounts::{self, Account},
+    adapter::{Event as Signal, Interaction},
     config::*,
     engine::*,
     providers::{self, Pinned, Provider},
@@ -212,15 +213,6 @@ fn prompt(task: &Task, w: &Worker) -> String {
 
 const MAX_LINE: u64 = 1024 * 1024;
 const MAX_ANSWER: usize = 64 * 1024;
-enum Signal {
-    Dispatch(u32, mpsc::Sender<()>),
-    /// Connected, but the CLI reports its session later.
-    Connected,
-    Ready(String),
-    Message(String),
-    Usage(TokenUsage),
-    End(Status, String),
-}
 type Outcome = (Status, String);
 
 #[derive(Debug)]
@@ -340,12 +332,32 @@ fn read_events(
             continue;
         }
         // Never forward arbitrary JSON, stderr, raw tool output or reasoning.
-        let value: serde_json::Value = serde_json::from_slice(&line)
+        // Typed discriminators reject duplicate type fields, including a
+        // second, benign item type after a command or file change.
+        #[derive(serde::Deserialize)]
+        struct Frame {
+            #[serde(rename = "type")]
+            kind: String,
+            item: Option<Item>,
+            thread_id: Option<String>,
+            usage: Option<serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Item {
+            #[serde(rename = "type")]
+            kind: String,
+            text: Option<String>,
+        }
+        let frame: Frame = serde_json::from_slice(&line)
             .map_err(|_| anyhow::anyhow!("Invalid Codex JSONL event"))?;
-        match value["type"].as_str() {
-            Some("thread.started") => {
-                let id = value["thread_id"]
-                    .as_str()
+        if let Some(action) = Interaction::from_kind(&frame.kind) {
+            bail!(action);
+        }
+        match frame.kind.as_str() {
+            "thread.started" => {
+                let id = frame
+                    .thread_id
+                    .as_deref()
                     .context("Missing Codex thread ID")?;
                 ensure!(
                     !started && valid_id(id),
@@ -355,12 +367,15 @@ fn read_events(
                 tx.try_send(Signal::Ready(id.into()))
                     .map_err(|_| anyhow::anyhow!("Runtime unavailable"))?;
             }
-            Some("item.completed" | "item.started" | "item.updated") => {
+            "item.completed" | "item.started" | "item.updated" => {
                 ensure!(started && !complete, "Unexpected Codex event order");
-                let item = &value["item"];
-                match item["type"].as_str() {
-                    Some("agent_message") if value["type"] == "item.completed" => {
-                        let text = item["text"].as_str().context("Missing response text")?;
+                let item = frame.item.context("Missing Codex item")?;
+                if let Some(action) = Interaction::from_kind(&item.kind) {
+                    bail!(action);
+                }
+                match item.kind.as_str() {
+                    "agent_message" if frame.kind == "item.completed" => {
+                        let text = item.text.as_deref().context("Missing response text")?;
                         let text = clean(text)?;
                         if updates < 8 {
                             let _ = tx.try_send(Signal::Message(text.clone()));
@@ -368,26 +383,28 @@ fn read_events(
                         }
                         answer = Some(text);
                     }
-                    Some("reasoning" | "agent_message" | "todo_list" | "plan") => {}
+                    "reasoning" | "agent_message" | "todo_list" | "plan" => {}
                     _ => bail!("Unsupported tool or interaction in a read-only run"),
                 }
             }
-            Some("turn.completed") => {
+            "turn.completed" => {
                 ensure!(started && !complete, "Unexpected Codex completion");
                 complete = true;
                 // Usage is optional metadata. Never estimate missing values or
                 // persist arbitrary provider fields with the reviewed answer.
-                if let Ok(usage) = serde_json::from_value(value["usage"].clone()) {
+                if let Some(usage) = frame.usage.and_then(|v| serde_json::from_value(v).ok()) {
                     let _ = tx.try_send(Signal::Usage(usage));
                 }
             }
-            Some("turn.failed" | "error") if !complete && out_of_quota(&value) => {
-                return Err(NoQuota.into());
+            "turn.failed" | "error" => {
+                if !complete && out_of_quota(&serde_json::from_slice(&line)?) {
+                    return Err(NoQuota.into());
+                }
+                bail!(
+                    "Codex reported an error. Verify login, connectivity, model and usage limits."
+                )
             }
-            Some("turn.failed" | "error") => bail!(
-                "Codex reported an error. Verify login, connectivity, model and usage limits."
-            ),
-            Some("turn.started") if started && !complete => {}
+            "turn.started" if started && !complete => {}
             _ => bail!("Unrecognized Codex protocol event"),
         }
         monitor.activity.store(monitor.elapsed(), Ordering::Relaxed);
@@ -440,10 +457,16 @@ impl Target {
             Self::Provider(provider, _) => provider.label(),
         }
     }
-    fn probe(&self, dir: &Path, cancel: &AtomicBool) -> Result<()> {
+    fn probe(
+        &self,
+        dir: &Path,
+        model: &str,
+        cancel: &AtomicBool,
+        trial: Option<&providers::isolation::TrialDirectories>,
+    ) -> Result<()> {
         match self {
             Self::Codex(binary, account) => binary.probe(dir, account.as_ref()),
-            Self::Provider(provider, pinned) => pinned.probe(*provider, cancel),
+            Self::Provider(provider, pinned) => pinned.probe(*provider, model, cancel, trial),
         }
     }
     fn command(&self, dir: &Path, model: &str) -> Command {
@@ -472,25 +495,55 @@ impl Target {
 fn read_answer(
     provider: Provider,
     model: &str,
+    workspace: Option<&Path>,
     stdout: impl io::Read,
     tx: &SyncSender<Signal>,
     monitor: &Monitor,
 ) -> Result<String> {
     let mut connected = false;
-    let answer = providers::stream::read(provider, model, BufReader::new(stdout), |session| {
-        monitor.activity.store(monitor.elapsed(), Ordering::Relaxed);
-        let signal = match session {
-            Some(id) => Signal::Ready(id.into()),
-            None if !connected => Signal::Connected,
-            None => return Ok(()),
-        };
-        connected = true;
-        tx.try_send(signal)
-            .map_err(|_| anyhow::anyhow!("Runtime unavailable"))
-    })?;
+    let answer = providers::stream::read_in(
+        provider,
+        model,
+        workspace,
+        BufReader::new(stdout),
+        |session| {
+            monitor.activity.store(monitor.elapsed(), Ordering::Relaxed);
+            let signal = match session {
+                Some(id) => Signal::Ready(id.into()),
+                None if !connected => Signal::Connected,
+                None => return Ok(()),
+            };
+            connected = true;
+            tx.try_send(signal)
+                .map_err(|_| anyhow::anyhow!("Runtime unavailable"))
+        },
+    )?;
     let text = clean(&answer.text)?;
     let _ = tx.try_send(Signal::Usage(answer.usage));
     Ok(text)
+}
+
+/// Normalize reports from every external decoder at the same boundary.
+/// A rejected interaction also aborts the reader. A disconnected runtime
+/// cannot make the remainder of the stream eligible for acceptance.
+fn decode(
+    provider: Option<Provider>,
+    model: &str,
+    workspace: Option<&Path>,
+    stdout: impl io::Read,
+    tx: &SyncSender<Signal>,
+    monitor: &Monitor,
+) -> Result<String> {
+    let result = match provider {
+        None => read_events(stdout, tx, monitor),
+        Some(provider) => read_answer(provider, model, workspace, stdout, tx, monitor),
+    };
+    if let Err(error) = &result
+        && let Some(action) = error.downcast_ref::<Interaction>()
+    {
+        let _ = tx.try_send(Signal::Interaction(*action));
+    }
+    result
 }
 
 fn execute(
@@ -505,12 +558,24 @@ fn execute(
     let name = target.name();
     let dir = tempfile::tempdir()?;
     target.unchanged()?;
-    target.probe(dir.path(), &cancel)?;
+    let isolation = matches!(target, Target::Provider(Provider::Claude, _))
+        .then(|| providers::isolation::TrialDirectories::prepare(dir.path()))
+        .transpose()?;
+    target.probe(
+        dir.path(),
+        &worker.config.model,
+        &cancel,
+        isolation.as_ref(),
+    )?;
     target.unchanged()?;
     if cancel.load(Ordering::Acquire) {
         return Ok((Status::Cancelled, "Cancelled before dispatch".into()));
     }
     let mut cmd = target.command(dir.path(), &worker.config.model);
+    if let Some(trial) = &isolation {
+        trial.verify()?;
+        trial.apply(&mut cmd);
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -528,16 +593,35 @@ fn execute(
     // The prompt is on its way. From here on only a clean result proves that
     // a client without its own work has nothing left running elsewhere.
     let owned = target.owns_work();
-    let outcome = deliver(target, task, worker, tx, cancel, monitor, child);
+    let route = OutputRoute {
+        name,
+        provider: match target {
+            Target::Codex(..) => None,
+            Target::Provider(p, _) => Some(p),
+        },
+        workspace: isolation.as_ref().map(|t| t.work().to_owned()),
+    };
+    let outcome = deliver(route, task, worker, tx, cancel, monitor, child);
     match outcome {
-        Ok((Status::Completed, answer)) => Ok((Status::Completed, answer)),
+        Ok((Status::Completed, answer)) => {
+            if let Some(trial) = isolation {
+                trial.verify()?;
+            }
+            Ok((Status::Completed, answer))
+        }
         _ if !owned => Ok((Status::Interrupted, detached(name))),
         other => other,
     }
 }
 
+struct OutputRoute {
+    name: &'static str,
+    provider: Option<Provider>,
+    workspace: Option<PathBuf>,
+}
+
 fn deliver(
-    target: Target,
+    route: OutputRoute,
     task: &Task,
     worker: &Worker,
     tx: &SyncSender<Signal>,
@@ -545,7 +629,7 @@ fn deliver(
     monitor: Arc<Monitor>,
     mut child: process::Owned,
 ) -> Result<Outcome> {
-    let name = target.name();
+    let name = route.name;
     let stdout = child.child.stdout.take().unwrap();
     let mut stderr = child.child.stderr.take().unwrap();
     let mut stdin = child.child.stdin.take().unwrap();
@@ -558,10 +642,14 @@ fn deliver(
     monitor.activity.store(monitor.elapsed(), Ordering::Relaxed);
     let model = worker.config.model.clone();
     let reader = thread::spawn(move || {
-        let result = match target {
-            Target::Codex(..) => read_events(stdout, &output, &activity),
-            Target::Provider(p, _) => read_answer(p, &model, stdout, &output, &activity),
-        };
+        let result = decode(
+            route.provider,
+            &model,
+            route.workspace.as_deref(),
+            stdout,
+            &output,
+            &activity,
+        );
         failed.store(result.is_err(), Ordering::Release);
         result
     });
@@ -622,6 +710,7 @@ struct Running {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Signal>,
     duplicate_session: bool,
+    rejected: Option<Interaction>,
     /// Its state could not be recorded. Later signals no longer count.
     broken: bool,
 }
@@ -692,7 +781,8 @@ impl Pool {
                         Signal::End(s, m)
                     }
                 };
-                let quiet = stopping || job.broken || job.duplicate_session;
+                let quiet =
+                    stopping || job.broken || job.duplicate_session || job.rejected.is_some();
                 let stands = match event {
                     Signal::Dispatch(pid, gate) if !quiet => {
                         let dispatched = Change::CodexDispatch(id, pid, process::birth(pid));
@@ -734,6 +824,11 @@ impl Pool {
                         .isolated(id, now, |e| e.record(now, Change::CodexMessage(id, text)))?,
                     Signal::Usage(usage) if !quiet => engine
                         .isolated(id, now, |e| e.record(now, Change::CodexUsage(id, usage)))?,
+                    Signal::Interaction(action) if !quiet => {
+                        job.rejected = Some(action);
+                        job.cancel.store(true, Ordering::Release);
+                        true
+                    }
                     Signal::End(status, message) => {
                         let ended = status != Status::Interrupted;
                         let (broken, duplicate) = (job.broken, job.duplicate_session);
@@ -752,6 +847,12 @@ impl Pool {
                             } else if duplicate && ended {
                                 let message = format!("{name} reused an existing session ID");
                                 (Status::Failed, message)
+                            } else if let Some(reason) = job.rejected {
+                                if ended {
+                                    (Status::Failed, reason.to_string())
+                                } else {
+                                    (Status::Interrupted, format!("{reason} {message}"))
+                                }
                             } else if status == Status::WaitingInput {
                                 return e.block_quota(id, now);
                             } else {
@@ -815,6 +916,7 @@ impl Pool {
                 cancel: cancel.clone(),
                 rx,
                 duplicate_session: false,
+                rejected: None,
                 broken: false,
             },
         );
@@ -915,6 +1017,7 @@ mod tests {
                 cancel: cancel.clone(),
                 rx,
                 duplicate_session: false,
+                rejected: None,
                 broken: false,
             };
             pool.active.insert(*id, running);
@@ -1035,3 +1138,6 @@ mod tests {
         assert_eq!(clean(&text).unwrap(), "Found [key removed] here");
     }
 }
+
+#[cfg(test)]
+mod streams;

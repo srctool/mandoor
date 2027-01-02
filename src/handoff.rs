@@ -93,8 +93,7 @@ pub(crate) fn offer(
     let mut config = state
         .project(w.project)?
         .resolve(coordinator, &assignment)?;
-    config.context.push_str(&task.memory);
-    config.context.push_str(&w.criteria);
+    config.include_task(&task.memory, &w.criteria)?;
     crate::preflight::verify(&config, task.mode, w.scenario)?;
     ensure!(
         config.writes == w.config.writes,

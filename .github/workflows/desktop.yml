@@ -32,6 +32,11 @@ jobs:
           rustup target add x86_64-apple-darwin
           cargo check --locked --all-targets --target x86_64-apple-darwin
       - name: Test both identities
+        # Each IPC case starts its own runtime and multiple child processes.
+        # Bound concurrent test cases on the shared Windows runner. The
+        # parallel workers and independent clients inside a case still run.
+        env:
+          RUST_TEST_THREADS: ${{ runner.os == 'Windows' && '2' || '4' }}
         run: |
           cargo test --locked
           cargo test --locked --features production

@@ -31,7 +31,7 @@ const STORAGE_RETRY: Duration = Duration::from_secs(1);
 /// Raise this whenever a command, a response or the state inside it changes.
 /// The window and the runtime are separate processes, so after an update they
 /// can come from different builds. `tests/formats.rs` fails until both agree.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 8;
 const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 pub fn now() -> u64 {
@@ -60,6 +60,7 @@ pub enum Action {
         worker: Id,
         account: Option<String>,
     },
+    ReviewContinuation(crate::continuation::Request),
     Reload,
     /// Every note of one project.
     Memory(Id),
@@ -73,6 +74,11 @@ pub enum Action {
     },
     Save(Project),
     Remove(Id),
+    SaveDraft(Draft),
+    OpenDraft {
+        project: Id,
+        version: Id,
+    },
     Preview(Draft),
     LaunchReviewed(Id),
     Launch(Draft),
@@ -96,6 +102,11 @@ pub enum Action {
         correction: String,
     },
     OfferReturn {
+        task: Id,
+        criterion: usize,
+        correction: String,
+    },
+    OfferRevision {
         task: Id,
         criterion: usize,
         correction: String,
@@ -149,6 +160,38 @@ pub enum Action {
         approved: bool,
     },
     ExitIfIdle,
+    /// Recorded work per role, agent and model, of one project or all.
+    Performance(Option<Id>),
+    /// The timelines that show one journal event.
+    FindEvent(Id),
+    /// Two ended runs side by side.
+    CompareRuns(Id, Id),
+    /// Earlier settings of one role in a project.
+    RoleHistory(Id, String),
+    /// Private work for later, per project.
+    FollowUps(Id),
+    SaveFollowUp(Id, crate::followups::Note),
+    /// Another attempt showed the same as this item.
+    SameFollowUp(Id, Id, crate::followups::Source),
+    FinishFollowUp(Id, Id, bool),
+    DeleteFollowUp(Id, Id),
+    /// Returns the linked draft, or saves the first one.
+    DraftFollowUp(Id, Id),
+    /// Run the failed check of a task on its base.
+    CheckBase(Id),
+    StopBaseCheck(Id),
+    /// The shown budget and the new one.
+    RaiseTokenBudget {
+        task: Id,
+        from: u64,
+        to: u64,
+    },
+    /// One item of an assisted task may start.
+    ApproveStart(Id),
+    ApproveAttempt {
+        task: Id,
+        limit: u16,
+    },
 }
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct View {
@@ -174,6 +217,7 @@ pub struct View {
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Response {
+    pub opened: Option<crate::drafts::Opened>,
     #[serde(default)]
     pub protocol: u32,
     #[serde(default)]
@@ -201,6 +245,16 @@ pub struct Response {
     pub memory: Vec<crate::memory::Recalled>,
     #[serde(default)]
     pub keep_days: Option<u32>,
+    #[serde(default)]
+    pub follow_ups: Vec<crate::followups::Item>,
+    #[serde(default)]
+    pub revisions: Vec<crate::revisions::Revision>,
+    #[serde(default)]
+    pub runs: Option<crate::runs::Runs>,
+    #[serde(default)]
+    pub found: Vec<crate::timeline::Found>,
+    #[serde(default)]
+    pub performance: Vec<(crate::performance::Setup, crate::performance::Record)>,
     /// What the reviewed brief leaves open or answers.
     #[serde(default)]
     pub questions: Vec<crate::interview::Question>,
@@ -225,8 +279,12 @@ pub struct Response {
 }
 // Keep only the latest review in memory. A stale window must review again.
 struct Review {
+    // The same prompt text can refer to different note revisions or files.
+    // Keep this only for the lifetime of the open review.
+    memory: Vec<crate::memory::Recalled>,
     answers: Vec<crate::memory::Note>,
     switch: Option<Id>,
+    continuation: Option<crate::continuation::Request>,
     roles: Vec<String>,
     pins: Pins,
     repository: Option<Repository>,
@@ -409,7 +467,7 @@ impl Service {
             let pool = &self.workspaces;
             engine.confirm_kills(at, |task, id| pool.working(task, id))?;
             engine.confirm_pauses(at, |task, id| pool.working(task, id))?;
-            engine.tick(at)
+            engine.tick_in(at, Some(&self.paths))
         });
         match result {
             Ok(()) => self.saved(),
@@ -486,7 +544,9 @@ impl Service {
         let mut pins = Pins::default();
         let mut repository = None;
         let mut switching = None;
+        let mut continuation = None;
         let mut reviewed_roles = None;
+        let mut reviewed_memory = None;
         let mut answers = vec![];
         let action = if let Action::LaunchReviewed(id) = action {
             ensure!(
@@ -528,12 +588,19 @@ impl Service {
                 }
             }
             switching = review.switch;
+            continuation = review.continuation;
             reviewed_roles = Some(review.roles);
+            reviewed_memory = Some(review.memory);
             answers = review.answers;
             pins = review.pins;
             expected = Some(review.configs);
             repository = review.repository;
             Action::Launch(review.draft)
+        } else if let Action::ReviewContinuation(request) = action {
+            self.review = None;
+            let draft = self.engine.state.follow_up_draft(&request)?;
+            continuation = Some(request);
+            Action::Preview(draft)
         } else if let Action::ReviewAccount { worker, account } = action {
             self.review = None;
             switching = Some(worker);
@@ -570,7 +637,13 @@ impl Service {
             }
             Action::Remember(id, note) => {
                 let project = self.engine.state.project(id)?;
-                out.saved = Some(crate::memory::remember(&self.paths, project, note, at)?);
+                let task = (note
+                    .task
+                    .and_then(|task| self.engine.state.tasks.get(&task)))
+                .filter(|task| task.project == id);
+                let revision = task.and_then(|t| Some(t.combined.as_ref()?.tip.clone()));
+                let saved = crate::memory::remember(&self.paths, project, note, revision, at)?;
+                out.saved = Some(saved);
                 (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
             }
             Action::KeepNotes(id, days) => {
@@ -587,6 +660,65 @@ impl Service {
                 let project = self.engine.state.project(project)?;
                 crate::memory::forget(&self.paths, project.id, note)?;
                 (out.memory, out.keep_days) = crate::memory::list(&self.paths, project, at)?;
+            }
+            Action::Performance(project) => {
+                let engine = &self.engine;
+                let events = &engine.journal.events;
+                out.performance = crate::performance::measure(&engine.state, events, project);
+                return Ok(out);
+            }
+            Action::FindEvent(id) => {
+                let engine = &self.engine;
+                let tasks = engine.state.tasks.values();
+                out.found = crate::timeline::find(&engine.journal.events, tasks, id);
+                return Ok(out);
+            }
+            Action::CompareRuns(a, b) => {
+                let engine = &self.engine;
+                let events = &engine.journal.events;
+                out.runs = Some(crate::runs::compare_runs(&engine.state, events, a, b)?);
+                return Ok(out);
+            }
+            Action::RoleHistory(id, role) => {
+                self.engine.state.project(id)?;
+                let coordinator = self.current_coordinator()?;
+                let events = &self.engine.journal.events;
+                out.revisions = crate::revisions::list(events, &coordinator, id, &role);
+                return Ok(out);
+            }
+            Action::FollowUps(id) => {
+                self.engine.state.project(id)?;
+                out.follow_ups = crate::followups::list(&self.paths, id)?;
+                return Ok(out);
+            }
+            Action::SaveFollowUp(id, note) => {
+                self.engine.state.project(id)?;
+                out.saved = Some(crate::followups::save(&self.paths, id, note, at)?);
+                out.follow_ups = crate::followups::list(&self.paths, id)?;
+            }
+            Action::SameFollowUp(id, item, source) => {
+                self.engine.state.project(id)?;
+                crate::followups::same(&self.paths, id, item, source)?;
+                out.follow_ups = crate::followups::list(&self.paths, id)?;
+            }
+            Action::FinishFollowUp(id, item, done) => {
+                self.engine.state.project(id)?;
+                crate::followups::finish(&self.paths, id, item, done)?;
+                out.follow_ups = crate::followups::list(&self.paths, id)?;
+            }
+            Action::DeleteFollowUp(id, item) => {
+                self.engine.state.project(id)?;
+                crate::followups::delete(&self.paths, id, item)?;
+                out.follow_ups = crate::followups::list(&self.paths, id)?;
+            }
+            Action::DraftFollowUp(id, item) => {
+                let fresh = self.current_coordinator()?;
+                let engine = &mut self.engine;
+                engine.state.project(id)?;
+                out.saved = Some(crate::followups::draft(&self.paths, id, item, |draft| {
+                    engine.save_draft(&self.paths, &fresh, draft, at)
+                })?);
+                out.follow_ups = crate::followups::list(&self.paths, id)?;
             }
             Action::OfferHandoff { worker, agent } => {
                 out.handoff = Some(Box::new(self.offer(worker, &agent)?));
@@ -612,7 +744,20 @@ impl Service {
             } => {
                 let fresh = self.current_coordinator()?;
                 let state = &self.engine.state;
-                let found = state.return_work(&fresh, task, criterion, &correction)?;
+                let found = state.return_work(&fresh, task, criterion, &correction, false)?;
+                out.returning = Some(Box::new(found));
+                return Ok(out);
+            }
+            Action::OfferRevision {
+                task,
+                criterion,
+                correction,
+            } => {
+                let fresh = self.current_coordinator()?;
+                let found =
+                    self.engine
+                        .state
+                        .return_work(&fresh, task, criterion, &correction, true)?;
                 out.returning = Some(Box::new(found));
                 return Ok(out);
             }
@@ -623,11 +768,19 @@ impl Service {
                     shown.task,
                     shown.criterion,
                     &shown.correction,
+                    shown.revision.is_some(),
                 )?;
                 ensure!(
                     found == *shown,
                     "The work or its settings changed. Review the return again."
                 );
+                for item in &found.items {
+                    ensure!(
+                        !self.workspaces.working(found.task, item.worker),
+                        "Git work for #{} is still finishing. Review again when it has stopped.",
+                        item.worker
+                    );
+                }
                 self.engine.commit(&self.paths, |engine| {
                     engine.return_for_correction(found, at)
                 })?;
@@ -650,15 +803,18 @@ impl Service {
                     .commit(&self.paths, |engine| engine.replan(found, at))?;
             }
             Action::ReviewUpdate(draft) => {
-                out.update = Some(Box::new(self.engine.state.review_update(draft)?));
+                let review = self.engine.state.review_update(draft)?;
+                crate::attachments::verify(&self.paths, &review.draft.attachments)?;
+                out.update = Some(Box::new(review));
                 return Ok(out);
             }
             Action::SendUpdate(shown) => {
                 let found = self.engine.state.review_update(shown.draft.clone())?;
                 ensure!(
                     found == *shown,
-                    "A file or worker changed. Review the update again."
+                    "A file, worker or earlier update changed. Review the update again."
                 );
+                crate::attachments::verify(&self.paths, &found.draft.attachments)?;
                 self.engine
                     .commit(&self.paths, |engine| engine.send_update(found, at))?;
             }
@@ -783,6 +939,29 @@ impl Service {
                     self.review = None;
                 }
             }
+            Action::SaveDraft(draft) => {
+                self.review = None;
+                let fresh = self.current_coordinator()?;
+                let (project, old) = (draft.project, draft.saved_version);
+                let new = self.engine.save_draft(&self.paths, &fresh, draft, at)?;
+                if let Some(old) = old
+                    && let Err(err) = crate::followups::follow(&self.paths, project, old, new)
+                {
+                    crate::logs::note(format_args!("Cannot link draft {new}: {err:#}"));
+                }
+                out.saved = Some(new);
+            }
+            Action::OpenDraft { project, version } => {
+                self.review = None;
+                let fresh = self.current_coordinator()?;
+                out.opened = Some(self.engine.state.open_draft(
+                    &self.paths,
+                    &fresh,
+                    project,
+                    version,
+                    at,
+                )?);
+            }
             Action::Preview(draft) => {
                 self.review = None;
                 let report = self.preflight(&draft)?;
@@ -800,10 +979,14 @@ impl Service {
                 if out.error.is_some() {
                     return Ok(out);
                 }
+                if let Err(err) = self.engine.state.check_draft(&self.paths, &draft) {
+                    out.error = Some(err.to_string());
+                    return Ok(out);
+                }
                 if local {
                     ensure!(
-                        switching.is_none(),
-                        "Switching an account requires a supported adapter"
+                        switching.is_none() && continuation.is_none(),
+                        "A new session requires a supported adapter"
                     );
                     out.preview_only = true;
                     out.preview = Some(report.configs);
@@ -821,6 +1004,21 @@ impl Service {
                 } else {
                     Vec::new()
                 };
+                if let Some(request) = &continuation {
+                    let state = &self.engine.state;
+                    state.follow_up(
+                        self.coordinator.as_ref().context("Missing coordinator")?,
+                        request,
+                        &draft,
+                        &configs,
+                        &pins,
+                    )?;
+                    let task = &state.tasks[&state.worker(request.worker)?.task];
+                    ensure!(
+                        task.roles == roles,
+                        "Plan roles changed. Review a new task."
+                    );
+                }
                 if let Some(id) = switching {
                     self.engine
                         .state
@@ -835,8 +1033,15 @@ impl Service {
                 out.review_id = Some(self.generation);
                 out.preview = Some(configs.clone());
                 self.review = Some(Review {
+                    memory: out
+                        .memory
+                        .iter()
+                        .filter(|note| note.used)
+                        .cloned()
+                        .collect(),
                     answers,
                     switch: switching,
+                    continuation,
                     roles,
                     pins,
                     repository,
@@ -885,6 +1090,14 @@ impl Service {
                     Action::Remove(id) => Some(*id),
                     _ => None,
                 };
+                let removed_drafts: Vec<_> = self
+                    .engine
+                    .state
+                    .drafts
+                    .iter()
+                    .filter(|(_, info)| Some(info.project) == removed)
+                    .map(|(&version, info)| (version, info.clone()))
+                    .collect();
                 let current = || {
                     ensure!(
                         self.warning.is_none(),
@@ -900,14 +1113,17 @@ impl Service {
                     );
                     Ok(fresh)
                 };
+                let rules = self.coordinator.as_ref().map(crate::revisions::digests);
                 self.engine.commit(&self.paths, |engine| {
                     match command {
-                        Action::Save(p) => {
+                        Action::Save(mut p) => {
+                            p.rules = rules.unwrap_or(p.rules);
                             out.saved = Some(engine.save_project(p, at)?);
                             engine.schedule(at)?;
                         }
                         Action::Remove(id) => engine.remove_project(id, at)?,
                         Action::Launch(mut draft) => {
+                            engine.state.check_draft(&self.paths,&draft)?;
                             if draft.edits() {
                                 let project = engine.state.project(draft.project)?;
                                 let found = crate::worktree::survey(&project.root)?;
@@ -921,6 +1137,12 @@ impl Service {
                             if draft.memory.is_none() {
                                 let project = engine.state.project(draft.project)?;
                                 let notes = crate::memory::recall(&self.paths, project, &draft, at)?;
+                                ensure!(
+                                    reviewed_memory.as_ref().is_none_or(|reviewed| {
+                                        notes.iter().filter(|note|note.used).eq(reviewed.iter())
+                                    }),
+                                    "Project Memory changed. Review the task again."
+                                );
                                 draft.memory = Some(crate::memory::section(&notes));
                             }
                             let configs =
@@ -929,6 +1151,14 @@ impl Service {
                             if draft.mode==RunMode::Plan && !pins.is_empty() {
                                 ensure!(reviewed_roles.as_ref()==Some(&engine.state.project(draft.project)?.enabled_roles(&fresh)),
                                     "Plan roles changed. Review the task again.");
+                            }
+                            if let Some(request) = continuation {
+                                ensure!(expected.as_ref() == Some(&configs), "Worker settings or references changed. Review again.");
+                                let next = engine.state.follow_up(&fresh, &request, &draft, &configs, &pins)?;
+                                out.saved = Some(engine.state.worker(request.worker)?.task);
+                                let reason = Reason::new(Author::User, "You reviewed a follow-up to a completed answer for a fresh read-only session");
+                                engine.record(at, Change::Continued(request.worker, Box::new(next), reason))?;
+                                return engine.schedule(at);
                             }
                             if let Some(id)=switching {
                                 ensure!(expected.as_ref()==Some(&configs),"Worker settings or references changed. Review again.");
@@ -976,6 +1206,26 @@ impl Service {
                             candidate,
                             approved,
                         } => engine.decide_release(&self.paths, task, candidate, approved, at)?,
+                        Action::CheckBase(task) => {
+                            let change = crate::base_check::BaseChange::Requested;
+                            engine.record(at, Change::BaseCheck(task, change))?
+                        }
+                        Action::StopBaseCheck(task) => {
+                            let change = crate::base_check::BaseChange::Stopped;
+                            engine.record(at, Change::BaseCheck(task, change))?
+                        }
+                        Action::RaiseTokenBudget { task, from, to } => {
+                            engine.record(at, Change::BudgetRaised(task, from, to))?;
+                            engine.schedule(at)?;
+                        }
+                        Action::ApproveStart(worker) => {
+                            engine.record(at, Change::StartApproved(worker))?;
+                            engine.schedule(at)?;
+                        }
+                        Action::ApproveAttempt {task,limit} => {
+                            engine.record(at,Change::AttemptApproved(task,limit))?;
+                            engine.schedule(at)?;
+                        }
                         Action::Retry(id) => engine.retry(id, at)?,
                         Action::Reassign(id, role) => {
                             engine.reassign(&current()?, id, &role, at)?
@@ -996,11 +1246,28 @@ impl Service {
                             task: Some(task),
                             ..note
                         };
-                        crate::memory::remember(&self.paths, project, note, at).map(|_| ())
+                        crate::memory::remember(&self.paths, project, note, None, at).map(|_| ())
                     })
                 {
                     out.error = Some(format!(
                         "The task started, but its answers were not all saved: {err:#}"
+                    ));
+                }
+                for (version, info) in removed_drafts {
+                    if let Err(err) = crate::drafts::forget(&self.paths, version, &info) {
+                        crate::logs::note(format_args!(
+                            "Could not remove private draft #{version}: {err:#}"
+                        ));
+                        out.error = Some(format!(
+                            "Project unregistered. Could not remove private draft #{version}."
+                        ));
+                    }
+                }
+                if let Some(id) = removed
+                    && let Err(err) = crate::followups::remove(&self.paths, id)
+                {
+                    crate::logs::note(format_args!(
+                        "Cannot remove the follow-ups of project {id}: {err:#}"
                     ));
                 }
                 if let Some(id) = removed
@@ -1029,11 +1296,12 @@ impl Service {
     }
 }
 
-fn timeout(stream: &UnixStream) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    Ok(())
-}
+// The bound for reading an incomplete command is intentionally short.
+// A complete request can also spend time in the listener backlog and wait
+// for the single writer to finish a Git operation or a durable save.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The outer form of every command. It never changes, so that two builds can
 /// always tell each other why they cannot work together.
 #[derive(Serialize, Deserialize)]
@@ -1121,8 +1389,8 @@ struct Incoming {
 
 fn exchange(mut stream: UnixStream, commands: mpsc::SyncSender<Incoming>) -> Result<()> {
     stream.set_nonblocking(false)?;
-    timeout(&stream)?;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    stream.set_write_timeout(Some(FRAME_TIMEOUT))?;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -1144,7 +1412,7 @@ fn exchange(mut stream: UnixStream, commands: mpsc::SyncSender<Incoming>) -> Res
                 build: BUILD.into(),
                 error: Some(error),
             };
-            return Ok(serde_json::to_writer(&mut stream, &refusal)?);
+            return write_response(stream, &refusal);
         }
     };
     drop(bytes);
@@ -1156,10 +1424,16 @@ fn exchange(mut stream: UnixStream, commands: mpsc::SyncSender<Incoming>) -> Res
             client: thread::current().id(),
         })
         .map_err(|_| anyhow::anyhow!("Runtime stopped before handling request"))?;
-    let response = result.recv()?;
-    let mut writer = std::io::BufWriter::new(&mut stream);
-    serde_json::to_writer(&mut writer, &response)?;
+    write_response(stream, &result.recv()?)
+}
+
+fn write_response(stream: UnixStream, response: &impl Serialize) -> Result<()> {
+    let mut writer = std::io::BufWriter::new(stream);
+    serde_json::to_writer(&mut writer, response)?;
     writer.flush()?;
+    // EOF is the frame delimiter in both directions. Signal it explicitly
+    // after flushing, including for a refusal and the final shutdown reply.
+    writer.get_ref().shutdown(std::net::Shutdown::Write)?;
     Ok(())
 }
 
@@ -1222,10 +1496,12 @@ pub fn serve(paths: Paths) -> Result<()> {
     let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
     loop {
         clients.retain(|c| !c.is_finished());
-        match listener.accept() {
-            Ok((stream, _)) => {
-                contact = Instant::now();
-                if clients.len() < MAX_CLIENTS {
+        // Leave the next connection in the OS backlog when all readers are
+        // busy. Accepting and dropping it loses an already written command.
+        if clients.len() < MAX_CLIENTS {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    contact = Instant::now();
                     let tx = commands.clone();
                     match thread::Builder::new()
                         .name("mandoor-ipc".into())
@@ -1240,15 +1516,15 @@ pub fn serve(paths: Paths) -> Result<()> {
                         }
                     }
                 }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            // One failed connection, or too many open files, must not end the
-            // work of every project. Log a lasting problem once.
-            Err(e) => {
-                let kind = Some(e.kind());
-                if trouble != kind {
-                    crate::logs::note(format_args!("Cannot accept a client: {e}"));
-                    trouble = kind;
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                // One failed connection, or too many open files, must not end the
+                // work of every project. Log a lasting problem once.
+                Err(e) => {
+                    let kind = Some(e.kind());
+                    if trouble != kind {
+                        crate::logs::note(format_args!("Cannot accept a client: {e}"));
+                        trouble = kind;
+                    }
                 }
             }
         }
@@ -1277,12 +1553,22 @@ pub fn serve(paths: Paths) -> Result<()> {
 }
 
 fn exchange_frame(paths: &Paths, action: &Action) -> Result<Vec<u8>> {
-    let mut conn = UnixStream::connect(paths.socket())?;
-    timeout(&conn)?;
-    conn.write_all(&frame(action)?)?;
-    conn.shutdown(std::net::Shutdown::Write)?;
+    let request = frame(action)?;
+    let mut conn =
+        UnixStream::connect(paths.socket()).context("Cannot reach the Mandoor runtime")?;
+    // Configure both halves before sending anything. On macOS setting a
+    // timeout after the peer closes can fail even with reply bytes buffered.
+    conn.set_write_timeout(Some(FRAME_TIMEOUT))?;
+    conn.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    conn.write_all(&request)
+        .context("Could not write the runtime request")?;
+    conn.shutdown(std::net::Shutdown::Write)
+        .context("Could not finish the runtime request")?;
+    // No retry after writing. A missing reply cannot tell us whether a
+    // launch, approval or other command has already taken effect.
     let mut reply = Vec::new();
-    conn.read_to_end(&mut reply)?;
+    conn.read_to_end(&mut reply)
+        .context("Runtime reply lost. Check the current state before trying again.")?;
     ensure!(!reply.is_empty(), "The runtime closed the connection");
     Ok(reply)
 }

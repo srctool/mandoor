@@ -66,6 +66,8 @@ pub(crate) fn sources(state: &State, draft: &Draft) -> Result<Vec<Option<Source>
         let item = &original[origin.item - 1];
         if job.assignment.role == item.assignment.role
             && job.assignment.instructions == item.assignment.instructions
+            && job.assignment.exclusive == item.assignment.exclusive
+            && job.assignment.planned == item.assignment.planned
             && job.scope == item.scope
             && job.after.len() == item.after.len()
             && job
@@ -89,6 +91,9 @@ struct Item {
     scope: Vec<String>,
     #[serde(default)]
     after: Vec<usize>,
+    /// Files that an earlier item creates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    planned: Vec<String>,
     /// What must be true when this item is done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     results: Vec<Outcome>,
@@ -148,6 +153,17 @@ pub fn parse(items: &str, roles: &BTreeSet<String>) -> Result<Vec<Work>> {
             "Item {n} has a comma in its write scope"
         );
         crate::worktree::check_scope(&scope).with_context(|| format!("Write scope of item {n}"))?;
+        let clean = |entry: &String| !entry.contains(',');
+        ensure!(
+            item.planned.iter().all(clean),
+            "Item {n} has a comma in its planned inputs"
+        );
+        crate::worktree::check_scope(&item.planned)
+            .with_context(|| format!("Planned inputs of item {n}"))?;
+        ensure!(
+            item.planned.is_empty() || !item.after.is_empty(),
+            "Item {n} has planned inputs, but it waits for no item"
+        );
         let mut job = Work {
             after: item
                 .after
@@ -158,6 +174,7 @@ pub fn parse(items: &str, roles: &BTreeSet<String>) -> Result<Vec<Work>> {
             ..Default::default()
         };
         job.assignment.role = item.role;
+        job.assignment.planned = item.planned;
         job.assignment.instructions = item.instructions.trim().into();
         work.push(job);
     }
@@ -185,6 +202,7 @@ pub fn results(items: &str) -> Result<Vec<Criterion>> {
                 None => None,
             };
             found.push(Criterion {
+                output: None,
                 text: outcome.text.trim().into(),
                 check: outcome.check.trim().into(),
                 owner: Some(i),
@@ -202,7 +220,7 @@ pub fn results(items: &str) -> Result<Vec<Criterion>> {
 /// Asks an agent for work items in the format above.
 pub(crate) fn request(roles: &[String]) -> String {
     format!(
-        "After the plan, list its work items as a JSON array in one fenced block that starts with {OPEN} and ends with {CLOSE} on its own line. Use at most {LIMIT} items. Each item has \"role\", \"instructions\", \"scope\" (project files or folders that the item may change, or an empty array for work that changes nothing), \"after\" (1-based positions of items that must finish first) and \"results\" (an array of what must be true when the item is done, each with \"text\", \"check\" for how to verify it and what it must show, and optionally \"checked_by\" for the position of another item that checks it and waits for this one). Let independent items run together and give them separate scopes. Available roles: {}.",
+        "After the plan, list its work items as a JSON array in one fenced block that starts with {OPEN} and ends with {CLOSE} on its own line. Use at most {LIMIT} items. Each item has \"role\", \"instructions\", \"scope\" (project files or folders that the item may change, or an empty array for work that changes nothing), \"after\" (1-based positions of items that must finish first), optionally \"planned\" (new files that an earlier item creates and this one needs) and \"results\" (an array of what must be true when the item is done, each with \"text\", \"check\" for how to verify it and what it must show, and optionally \"checked_by\" for the position of another item that checks it and waits for this one). Let independent items run together and give them separate scopes. Available roles: {}.",
         roles.join(", ")
     )
 }
@@ -212,6 +230,7 @@ pub(crate) fn simulated(roles: &[&str]) -> String {
         .iter()
         .enumerate()
         .map(|(i, role)| Item {
+            planned: vec![],
             role: (*role).into(),
             instructions: format!("Complete step {} of the plan.", i + 1),
             scope: vec![],

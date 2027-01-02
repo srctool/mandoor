@@ -107,6 +107,7 @@ impl Ui {
         let mut card = panel(cx).mt_2()
             .child(row().flex_wrap().child(heading(name))
                 .child(hint(if stored.is_some() { "Setup saved · Runs disabled" } else { "Setup only · Runs disabled" },cx)))
+            .child(hint(provider.run_limit(), cx).whitespace_normal())
             .child(hint("Check & save runs version and help commands on a trusted executable. Sign-in is a separate CLI check. Neither sends a task.", cx).whitespace_normal());
         if self.view.coordinator.is_none() {
             return card.child(hint("Select a coordinator first.", cx));

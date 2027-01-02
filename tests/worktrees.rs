@@ -1,17 +1,22 @@
 //! Worktrees and integration in disposable repositories.
+#[path = "common/cli_fixture.rs"]
+mod cli_fixture;
+#[path = "common/process.rs"]
+mod process;
 use mandoor::{
     config::{MOCK, Project},
     engine::*,
     paths::Paths,
     preflight::Outcome,
-    runtime::{self, Action, Response},
+    runtime::{self, Action},
     workspace::tree,
     worktree::{self, Merge, Tree},
 };
+use process::{Process, ask, prepare_executable, start};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -132,14 +137,7 @@ fn scopes_cover_whole_path_parts() {
 /// runtime startup speed. All markers are siblings of the combined tree.
 fn check_program(dir: &Path) -> String {
     let exe = dir.join(format!("merge check{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        Command::new("rustc")
-            .args(["--edition=2024", "tests/fixtures/merge_check.rs", "-o"])
-            .arg(&exe)
-            .status()
-            .unwrap()
-            .success()
-    );
+    cli_fixture::install("merge_check", &exe);
     let path = mandoor::platform::command_path(&exe).unwrap();
     #[cfg(windows)]
     return format!(r#""{path}""#);
@@ -167,7 +165,7 @@ fn a_merge_that_fails_its_check_is_undone() {
         worktree::check(
             &repo,
             &combined,
-            &base,
+            (&base, &base),
             merged,
             command,
             limit,
@@ -176,9 +174,12 @@ fn a_merge_that_fails_its_check_is_undone() {
     };
     let at = || git(&combined.path, &["rev-parse", "HEAD"]);
     let minute = Duration::from_secs(60);
-    let Merge::Rejected(reason) = run("echo broken result&& exit 3", minute).unwrap() else {
+    let Merge::Failed(failure) = run("echo broken result&& exit 3", minute).unwrap() else {
         panic!()
     };
+    assert_eq!(failure.run.code, Some(3));
+    assert!(failure.candidate != base && failure.definitions.is_empty());
+    let reason = failure.run.text();
     assert!(
         reason.contains("exit code 3") && reason.contains("broken result"),
         "{reason}"
@@ -189,9 +190,11 @@ fn a_merge_that_fails_its_check_is_undone() {
     let markers = combined.path.parent().unwrap();
     let hang = format!("{} hang", check_program(dir.path()));
     let started = Instant::now();
-    let Merge::Rejected(reason) = run(&hang, Duration::from_secs(5)).unwrap() else {
+    let Merge::Failed(failure) = run(&hang, Duration::from_secs(5)).unwrap() else {
         panic!()
     };
+    assert_eq!(failure.run.code, None);
+    let reason = failure.run.text();
     assert!(reason.contains("did not finish"), "{reason}");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(markers.join("started").exists());
@@ -266,11 +269,33 @@ fn interrupted_git_work_repeats_safely_and_never_loses_commits() {
     let conflict = Merge::Conflict(vec!["b.txt".into()]);
     assert_eq!(merge(&second, &hc).unwrap(), conflict);
     // Stop in the middle of a conflicting merge, then repeat it.
-    let _ = Command::new("git")
+    let interrupted = Command::new("git")
         .current_dir(&combined.path)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args([
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(["merge", "-q", &hc])
-        .output();
-    assert!(!git(&combined.path, &["status", "--porcelain"]).is_empty());
+        .output()
+        .unwrap();
+    assert_eq!(
+        interrupted.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
+    assert_eq!(
+        git(&combined.path, &["diff", "--name-only", "--diff-filter=U"]),
+        "b.txt"
+    );
     assert_eq!(merge(&second, &hc).unwrap(), conflict);
     assert_eq!(git(&combined.path, &["rev-parse", "HEAD"]), second);
     // A branch moved by someone else is left alone.
@@ -314,34 +339,16 @@ fn interrupted_git_work_repeats_safely_and_never_loses_commits() {
     assert_eq!(checkout(&repo), before);
 }
 
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-fn start(paths: &Paths) -> Process {
-    let child = Process(
-        Command::new(env!("CARGO_BIN_EXE_mandoor"))
-            .arg("--runtime")
-            .env("MANDOOR_DATA_DIR", paths.0.parent().unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let since = Instant::now();
-    while runtime::send(paths, &Action::Get).is_err() {
-        assert!(since.elapsed() < Duration::from_secs(8));
-        thread::sleep(Duration::from_millis(40));
-    }
-    child
-}
-fn ask(paths: &Paths, action: Action) -> Response {
-    let reply = runtime::send(paths, &action).unwrap();
-    assert!(reply.error.is_none(), "{:?}", reply.error);
-    reply
-}
 fn until(paths: &Paths, what: &str, ready: impl Fn(&State) -> bool) -> State {
+    until_with_timeout(paths, what, ready, Duration::from_secs(20))
+}
+
+fn until_with_timeout(
+    paths: &Paths,
+    what: &str,
+    ready: impl Fn(&State) -> bool,
+    timeout: Duration,
+) -> State {
     let since = Instant::now();
     loop {
         let state = ask(paths, Action::Get).view.unwrap().state;
@@ -349,7 +356,7 @@ fn until(paths: &Paths, what: &str, ready: impl Fn(&State) -> bool) -> State {
             return state;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(20),
+            since.elapsed() < timeout,
             "Timed out: {what}: {:#?}",
             state
                 .workers
@@ -387,6 +394,7 @@ fn lab(check: &str) -> (tempfile::TempDir, PathBuf, Paths, Process, Id) {
     .unwrap();
     let paths = Paths(root.join(mandoor::paths::NAME));
     paths.prepare().unwrap();
+    prepare_executable(&paths);
     let process = start(&paths);
     ask(&paths, Action::Select(coordinator));
     let project = ask(
@@ -649,6 +657,32 @@ fn parallel_writers_combine_recover_and_clean_up() {
     let (engine, _) = Engine::recover(&paths, runtime::now()).unwrap();
     let recovered = &engine.state.tasks[&task];
     assert_eq!(&recovered.combined.as_ref().unwrap().tip, tip);
+    // Compare the pinned commits after cleanup and recovery. The checkout
+    // and the rejected worker have different content, neither may leak in.
+    let diff = engine.state.comparison(recovered).unwrap().read().unwrap();
+    let patch = diff.patch.unwrap();
+    assert!(patch.contains("mandoor-simulation/one.md"));
+    assert!(patch.contains("mandoor-simulation/two.md"));
+    assert!(!patch.contains("edited by the user") && !patch.contains("staged.txt"));
+    assert!(!diff.files.contains_key(&Some(conflicted)));
+    assert!(
+        diff.files
+            .get(&None)
+            .is_some_and(|paths| paths.iter().any(|s| s.ends_with("one.md")))
+    );
+    let mut lost = recovered.clone();
+    lost.combined.as_mut().unwrap().tip = "f".repeat(40);
+    assert!(
+        engine
+            .state
+            .comparison(&lost)
+            .unwrap()
+            .read()
+            .unwrap_err()
+            .to_string()
+            .contains("combined commit")
+    );
+    assert_eq!(checkout(&repo), after_commit);
     // Replay rejects a mismatched commit but keeps older digest-only releases readable.
     let mut replay = State::default();
     for event in &engine.journal.events {
@@ -1023,6 +1057,190 @@ fn a_checked_merge_survives_runtime_loss_and_late_consent() {
     assert!(mandoor::workspace::check_merge(&paths, task, first).is_err());
     assert_eq!(count(), 2);
     drop(process);
+}
+
+/// The command sees only the recorded base, and its folder is gone afterwards.
+#[test]
+fn a_check_on_the_base_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repository(dir.path());
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(repo.join("private.txt"), "not committed").unwrap();
+    let before = checkout(&repo);
+    let (path, branch) = (root.join("data/base"), "mandoor/9/base".to_owned());
+    let place = worktree::Tree { path, branch };
+    let run = |command: &str| {
+        let (minute, never) = (Duration::from_secs(60), root.join("never"));
+        worktree::check_base(&repo, &place, &base, command, minute, &never).unwrap()
+    };
+    let print = if cfg!(windows) { "cd" } else { "pwd" };
+    let found = run(&format!(
+        "git rev-parse HEAD&& {print}&& echo left> left.txt&& exit 4"
+    ));
+    assert_eq!((found.code, found.cut), (Some(4), false));
+    let lines: Vec<_> = found.output.lines().map(str::trim).collect();
+    assert_eq!(lines, [base.as_str(), "."]);
+    let show = if cfg!(windows) { "type" } else { "cat" };
+    assert!(!run(&format!("{show} private.txt")).passed());
+    assert!(run("git rev-parse HEAD").passed());
+    // A commit in it is never thrown away.
+    let add = "git -c user.name=x -c user.email=x@example.invalid -c commit.gpgSign=false commit --no-verify --allow-empty -m kept";
+    assert!(run(add).reason.contains("The check added commits"));
+    assert!(place.path.exists());
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn a_failed_check_is_compared_with_the_base_once_per_request() {
+    use mandoor::base_check::{Step, Verdict};
+    let tools = tempfile::tempdir().unwrap();
+    let check = format!(r#"{} wait "check & report" 7"#, check_program(tools.path()));
+    let (_dir, repo, paths, process, project) = lab(&check);
+    let before = checkout(&repo);
+    let launch = |description: &str, work| {
+        let review = ask(
+            &paths,
+            Action::Preview(Draft {
+                project,
+                description: description.into(),
+                work,
+                ..Default::default()
+            }),
+        );
+        ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+            .saved
+            .unwrap()
+    };
+    let task = launch(
+        "Compare a failed check",
+        vec![
+            job("one", Scenario::Edit, &[]),
+            job("two", Scenario::Pause, &[]),
+        ],
+    );
+    let worker = task * 100;
+    let folder = tree(&paths, task, None).path.with_file_name("base");
+    let (calls, resume) = (
+        folder.with_file_name("calls"),
+        folder.with_file_name("resume"),
+    );
+    let count = || fs::read_to_string(&calls).map_or(0, |text| text.lines().count());
+    let checked = |s: &State| s.tasks[&task].combined.as_ref().unwrap().base_check.clone();
+    let refused = || {
+        let reply = runtime::send(&paths, &Action::CheckBase(task)).unwrap();
+        reply.error.is_some()
+    };
+    until(&paths, "check running", |_| count() == 1);
+    // Nothing failed yet, so there is nothing to compare.
+    assert!(refused());
+    fs::write(&resume, b"").unwrap();
+    let state = until(&paths, "failed check", |s| {
+        s.workers[&worker].failed_check.is_some()
+    });
+    assert_eq!(state.base_verdict(&state.workers[&worker]), None);
+    assert_eq!(count(), 1, "Nothing runs before the user asks");
+
+    // The runtime disappears while the command runs on the base.
+    fs::remove_file(&resume).unwrap();
+    ask(&paths, Action::CheckBase(task));
+    assert!(refused());
+    until(&paths, "check on the base", |_| count() == 2);
+    assert_eq!(git(&folder, &["rev-parse", "HEAD"]), before[1]);
+    drop(process);
+    fs::write(&resume, b"").unwrap();
+    let _process = start(&paths);
+    let done = |n: usize| {
+        until(&paths, "base result", |s| {
+            checked(s).step == Step::Idle && checked(s).runs.len() == n
+        })
+    };
+    let state = done(1);
+    assert_eq!(count(), 2);
+    assert_eq!(
+        state.base_verdict(&state.workers[&worker]),
+        Some(Verdict::Same)
+    );
+    assert!(!folder.exists());
+    // The comparison never lets the merge through.
+    assert!(!state.workers[&worker].workspace.as_ref().unwrap().merged);
+
+    // Both ways to stop end the command instead of waiting for it.
+    fs::remove_file(&resume).unwrap();
+    for (run, stop) in [
+        (2, Action::StopBaseCheck(task)),
+        (3, Action::Kill { task, worker: None }),
+    ] {
+        ask(&paths, Action::CheckBase(task));
+        until(&paths, "another run", |_| count() == run + 1);
+        ask(&paths, stop);
+        let state = done(run);
+        assert!(
+            checked(&state).runs[run - 1]
+                .reason
+                .contains("You stopped this check")
+        );
+        let verdict = state.base_verdict(&state.workers[&worker]).unwrap();
+        assert_eq!(verdict.label(), "Inconclusive");
+        assert!(!folder.exists());
+    }
+    until(&paths, "everything stopped", State::idle);
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn work_that_breaks_a_passing_base_is_named() {
+    use mandoor::base_check::Verdict;
+    let file = Path::new("mandoor-simulation").join("one.md");
+    let check = if cfg!(windows) {
+        format!("if exist {} exit 1", file.display())
+    } else {
+        format!("test ! -e {}", file.display())
+    };
+    let (_dir, repo, paths, _process, project) = lab(&check);
+    let before = checkout(&repo);
+    let review = ask(
+        &paths,
+        Action::Preview(Draft {
+            project,
+            description: "Break the base".into(),
+            work: vec![job("one", Scenario::Edit, &[])],
+            ..Default::default()
+        }),
+    );
+    let launch = Action::LaunchReviewed(review.review_id.unwrap());
+    let task = ask(&paths, launch).saved.unwrap();
+    let worker = task * 100;
+    until(&paths, "failed check", |s| {
+        s.workers[&worker].failed_check.is_some()
+    });
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    for commit in [
+        &state.workers[&worker]
+            .workspace
+            .as_ref()
+            .unwrap()
+            .head
+            .clone()
+            .unwrap(),
+        &state.workers[&worker]
+            .failed_check
+            .as_ref()
+            .unwrap()
+            .candidate,
+    ] {
+        let hits = state.search(&commit[..9]);
+        assert_eq!((hits.len(), hits[0].attempts[0].0), (1, worker));
+    }
+    ask(&paths, Action::CheckBase(task));
+    let state = until(&paths, "verdict", |s| {
+        s.base_verdict(&s.workers[&worker]).is_some()
+    });
+    assert_eq!(
+        state.base_verdict(&state.workers[&worker]),
+        Some(Verdict::OnlyCandidate)
+    );
+    assert_eq!(checkout(&repo), before);
 }
 
 #[test]
@@ -1449,6 +1667,7 @@ fn another_agent_continues_from_the_last_verified_step() {
     let draft = Draft {
         project,
         description: "Change files in steps".into(),
+        attempt_limit: Some(2),
         work: vec![
             first,
             job("two", Scenario::Edit, &[0]),
@@ -1519,6 +1738,18 @@ fn another_agent_continues_from_the_last_verified_step() {
     refuse(Action::HandOff(given.clone()));
     drop(process);
     let _process = start(&paths);
+    let blocked = ask(&paths, Action::Get).view.unwrap().state;
+    assert_eq!(blocked.tasks[&task].attempts, 2);
+    assert!(blocked.needs_attempt(&blocked.workers[&id(3)]));
+    assert!(blocked.workers[&id(3)].workspace.is_none());
+    assert!(!tree(&paths, task, Some(id(3))).path.exists());
+    ask(&paths, Action::ApproveAttempt { task, limit: 2 });
+    let checked = until(&paths, "the replacement is combined", |s| {
+        s.workers[&id(3)].done()
+    });
+    assert_eq!(checked.tasks[&task].attempts, 3);
+    assert!(checked.needs_attempt(&checked.workers[&id(1)]));
+    ask(&paths, Action::ApproveAttempt { task, limit: 3 });
     let state = until(&paths, "the work is combined", |s| {
         s.matches(&s.tasks[&task], Status::Completed)
             && s.workers[&id(1)]
@@ -1527,6 +1758,7 @@ fn another_agent_continues_from_the_last_verified_step() {
                 .is_some_and(|w| w.place == Place::Removed)
     });
     assert_eq!(state.tasks[&task].workers.len(), 4);
+    assert_eq!(state.tasks[&task].attempts, 4);
     let next = &state.workers[&id(3)];
     assert_eq!(state.workers[&id(0)].replaced_by, Some(id(3)));
     assert_eq!(next.config.agent, "beta");
@@ -1610,7 +1842,10 @@ fn a_kill_ends_a_running_check_and_undoes_its_merge_across_a_restart() {
     };
 
     // A file that the check changed is not Mandoor's to discard.
-    fs::write(combined.path.join("kept.txt"), "changed by the check").unwrap();
+    let kept = combined.path.join("kept.txt");
+    // The working copy can have CRLF even when the blob uses LF.
+    let original = fs::read(&kept).unwrap();
+    fs::write(&kept, "changed by the check").unwrap();
     // The runtime dies right after the kill is saved. The next one finishes it.
     let killed = ask(&paths, Action::Kill { task, worker: None });
     drop(process);
@@ -1626,7 +1861,8 @@ fn a_kill_ends_a_running_check_and_undoes_its_merge_across_a_restart() {
     assert_eq!(record.combined.as_ref().unwrap().merging, Some(id(0)));
     assert!(!state.matches(record, Status::Cancelled));
     assert!(state.workers[&id(0)].occupies_slot());
-    fs::write(combined.path.join("kept.txt"), "committed\n").unwrap();
+    fs::write(&kept, original).unwrap();
+    assert!(git(&combined.path, &["status", "--porcelain"]).is_empty());
     ask(
         &paths,
         Action::Kill {
@@ -1991,6 +2227,556 @@ fn a_pause_lets_the_running_edit_end_and_starts_nothing_new() {
 }
 
 #[test]
+fn revised_pagination_contract_supersedes_only_dependent_checks_on_the_same_commit() {
+    use mandoor::criteria::{Criterion, Progress};
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let mut config = ask(&paths, Action::Get).view.unwrap().state.projects[&project].clone();
+    config.max_workers = Some(2);
+    ask(&paths, Action::Save(config));
+    let read = |role, scenario, after| {
+        let mut w = job(role, scenario, &[after]);
+        w.assignment.writes = mandoor::config::Policy::Deny;
+        w
+    };
+    let result = |text: &str, owner| Criterion {
+        output: None,
+        text: text.into(),
+        check: "Compare CSV rows and order IDs".into(),
+        owner: Some(owner),
+        verifier: Some(owner + 1),
+    };
+    let mut draft = Draft {
+        project,
+        description: "Flutter CSV export using Go pagination v1".into(),
+        work: vec![
+            job("one", Scenario::Edit, &[]),
+            read("one", Scenario::Complete, 0),
+            read("check", Scenario::Input, 1),
+            read("two", Scenario::Complete, 2),
+            read("check", Scenario::Complete, 3),
+            read("one", Scenario::Complete, 4),
+            read("check", Scenario::Complete, 5),
+            // Formatting waits for the check, but doesn't consume pagination.
+            read("two", Scenario::Complete, 2),
+            read("check", Scenario::Complete, 7),
+            read("check", Scenario::Complete, 1),
+            // This check of the same author is ordered through formatting.
+            // Its evidence depends on the author even without an output ID.
+            read("check", Scenario::Complete, 7),
+        ],
+        criteria: vec![
+            result("Pagination contract", 1),
+            result("Flutter client", 3),
+            result("CSV export", 5),
+            result("Formatting", 7),
+            Criterion {
+                verifier: Some(9),
+                output: Some(mandoor::criteria::Output {
+                    id: "sorting".into(),
+                    consumers: vec![3],
+                }),
+                ..result("Stable sorting", 1)
+            },
+            Criterion {
+                verifier: Some(10),
+                ..result("Examples in the contract", 1)
+            },
+        ],
+        release: true,
+        ..Default::default()
+    };
+    draft.work[3].after.push(9);
+    draft.criteria[0].output = Some(mandoor::criteria::Output {
+        id: "pagination".into(),
+        consumers: vec![3],
+    });
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let id = |n: Id| task * 100 + n;
+    let answer = |s: &State, version: &str| {
+        let w = s.latest(id(2)).unwrap();
+        Action::Reply(Reply {
+            worker: w.id,
+            session: w.session,
+            request: w.progress.request.as_ref().unwrap().id,
+            answer: Answer::Text(version.into()),
+        })
+    };
+    let waiting = |s: &State| s.latest(id(2)).unwrap().status() == Status::WaitingInput;
+    let ready = |s: &State| {
+        let record = &s.tasks[&task];
+        s.awaiting_release(record) && s.unverified_results(record).is_empty()
+    };
+    let v1 = answer(&until(&paths, "first version", waiting), "v1");
+    ask(&paths, v1.clone());
+    let old = until_with_timeout(
+        &paths,
+        "all six original findings",
+        ready,
+        Duration::from_secs(90),
+    );
+    let record = &old.tasks[&task];
+    let check_inputs = |s: &State| {
+        let consumer = s.latest(id(3)).unwrap();
+        assert_eq!(
+            consumer.inputs,
+            [
+                mandoor::criteria::Input {
+                    id: "pagination".into(),
+                    producer: s.latest(id(1)).unwrap().id,
+                    verifier: s.latest(id(2)).unwrap().id
+                },
+                mandoor::criteria::Input {
+                    id: "sorting".into(),
+                    producer: s.latest(id(1)).unwrap().id,
+                    verifier: s.latest(id(9)).unwrap().id,
+                }
+            ]
+        );
+        let unrelated = s.latest(id(7)).unwrap();
+        assert!(unrelated.inputs.is_empty() && s.handoffs(unrelated).is_empty());
+    };
+    check_inputs(&old);
+    let candidate = old.candidate(record).unwrap();
+    let shown = ask(
+        &paths,
+        Action::OfferRevision {
+            task,
+            criterion: 0,
+            correction: "Use cursor pagination v2".into(),
+        },
+    )
+    .returning
+    .unwrap();
+    let impact = shown.revision.as_ref().unwrap();
+    assert_eq!(impact.direct, [id(2), id(3), id(9), id(10)]);
+    assert_eq!(impact.indirect, [id(4), id(5), id(6)]);
+    assert_eq!(impact.results, [1, 2, 3, 5, 6]);
+    assert_eq!(impact.candidate, candidate);
+    assert_eq!(impact.next_owner, id(11));
+    let mut altered = shown.clone();
+    altered.revision.as_mut().unwrap().results.pop();
+    assert!(
+        runtime::send(&paths, &Action::Return(altered))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    assert!(ready(&ask(&paths, Action::Get).view.unwrap().state));
+    ask(&paths, Action::Return(shown.clone()));
+    until(&paths, "replacement check", waiting);
+    drop(process);
+    let _second = start(&paths);
+    let mut current = until(&paths, "recovered check", waiting);
+    // The other two checks of the new author can finish while pagination waits for input.
+    let pending = current.unverified_results(&current.tasks[&task]);
+    assert!(pending.starts_with(&[1, 2, 3]) && !pending.contains(&4));
+    let review = current.session_summary(&current.tasks[&task]);
+    assert_eq!(review.required, 6);
+    assert_eq!(review.passed + pending.len(), 6);
+    assert!(
+        review.results[..pending.len()]
+            .iter()
+            .all(|(n, status)| pending.contains(&(n + 1)) && *status != Progress::Passed)
+    );
+    assert!(
+        review
+            .remaining
+            .iter()
+            .any(|w| w.status == Status::WaitingInput)
+    );
+    assert!(
+        current
+            .latest(id(1))
+            .unwrap()
+            .config
+            .context
+            .contains("cursor pagination v2")
+    );
+    assert_eq!(current.progress(&current.tasks[&task], 3), Progress::Passed);
+    assert_eq!(current.latest(id(3)).unwrap().status(), Status::Queued);
+    assert!(runtime::send(&paths, &v1).unwrap().error.is_some());
+    assert!(
+        runtime::send(&paths, &Action::Return(shown))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let late = Event {
+        id: current.revision + 1,
+        at: runtime::now(),
+        integration: None,
+        change: Change::Verdict(task, old.verdict(record, 2).unwrap().clone()),
+    };
+    assert!(current.apply(&late).is_err());
+    ask(&paths, answer(&current, "v2"));
+    let fresh = until_with_timeout(
+        &paths,
+        "dependent checks repeated",
+        ready,
+        Duration::from_secs(90),
+    );
+    check_inputs(&fresh);
+    let updated = &fresh.tasks[&task];
+    assert_eq!(updated.combined, record.combined);
+    assert_eq!(fresh.verdict(updated, 3), old.verdict(record, 3));
+    let review = fresh.session_summary(updated);
+    assert_eq!(review.passed, 6);
+    assert!(review.remaining.is_empty());
+    assert!(fresh.awaiting_release(updated));
+    assert_eq!(updated.workers.len(), 19);
+    for n in [0, 1, 2, 4, 5] {
+        let now = fresh.verdict(updated, n).unwrap();
+        let previous = old.verdict(record, n).unwrap();
+        assert_ne!(now.owner, previous.owner);
+        assert_ne!(now.worker, previous.worker);
+        assert_eq!(now.revision, previous.revision);
+    }
+    let approve = |candidate| Action::Release {
+        task,
+        candidate,
+        approved: true,
+    };
+    assert!(
+        runtime::send(&paths, &approve(candidate))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    ask(&paths, approve(fresh.candidate(updated).unwrap()));
+    assert_eq!(checkout(&repo), before);
+}
+
+#[test]
+fn changed_contract_requires_a_new_check_before_release() {
+    use mandoor::criteria::{Criterion, Progress};
+
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let check = |after: &[usize]| {
+        let mut item = job("check", Scenario::Complete, after);
+        item.assignment.writes = mandoor::config::Policy::Deny;
+        item
+    };
+    // Two consecutive edits by the same role change the same simulated
+    // contract. The final general review cannot replace the API check.
+    let draft = Draft {
+        project,
+        description: "Revise the orders API contract after testing v1".into(),
+        work: vec![
+            job("one", Scenario::Edit, &[]),
+            check(&[0]),
+            job("one", Scenario::Edit, &[1]),
+            check(&[2]),
+        ],
+        criteria: vec![Criterion {
+            output: None,
+            text: "Orders response matches the contract".into(),
+            check: "Verify the returned order IDs".into(),
+            owner: Some(0),
+            verifier: Some(1),
+        }],
+        release: true,
+        ..Default::default()
+    };
+    let preview = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(preview.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let [author, tester, editor, final_check] = [0, 1, 2, 3].map(|id| task * 100 + id);
+    let ready = |s: &State| s.awaiting_release(&s.tasks[&task]);
+    let old = until(&paths, "updated contract awaiting approval", ready);
+    let record = &old.tasks[&task];
+    let original = &old.workers[&tester].review.as_ref().unwrap().commit;
+    let tip = &record.combined.as_ref().unwrap().tip;
+    assert_ne!(original, tip);
+    assert_eq!(
+        git(&repo, &["diff", "--name-only", original, tip]),
+        "mandoor-simulation/one.md"
+    );
+    assert_eq!(
+        &old.workers[&final_check].review.as_ref().unwrap().commit,
+        tip
+    );
+    assert_eq!(old.progress(record, 0), Progress::Outdated);
+    let approve = |candidate| Action::Release {
+        task,
+        candidate,
+        approved: true,
+    };
+    let stale = approve(old.candidate(record).unwrap());
+    drop(process);
+    let _second = start(&paths);
+    let restored = ask(&paths, Action::Get).view.unwrap().state;
+    assert_eq!(restored.unverified_results(&restored.tasks[&task]), [1]);
+    assert!(
+        runtime::send(&paths, &stale)
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("current independent check")
+    );
+    assert!(restored.can_recheck(&restored.workers[&tester]));
+    for id in [author, editor, final_check] {
+        assert!(!restored.can_recheck(&restored.workers[&id]));
+    }
+    ask(&paths, Action::Retry(tester));
+    assert!(
+        runtime::send(&paths, &Action::Retry(tester))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let fresh = until(&paths, "fresh verification", |s| {
+        ready(s) && s.progress(&s.tasks[&task], 0) == Progress::Passed
+    });
+    let record = &fresh.tasks[&task];
+    assert_eq!(record.workers.len(), 5);
+    let latest = fresh.latest(tester).unwrap();
+    assert!(!fresh.can_recheck(latest));
+    assert_eq!(fresh.verdict(record, 0).unwrap().worker, latest.id);
+    assert_eq!(
+        fresh.verdict(record, 0).unwrap().revision.as_ref(),
+        Some(tip)
+    );
+    assert!(fresh.unverified_results(record).is_empty());
+    assert!(runtime::send(&paths, &stale).unwrap().error.is_some());
+    ask(&paths, approve(fresh.candidate(record).unwrap()));
+    assert_eq!(checkout(&repo), before);
+}
+
+/// Start work at level 4 in a project that allows it.
+fn autonomous(paths: &Paths, project: Id, work: Vec<Work>) -> Id {
+    use mandoor::autonomy::Level;
+    let state = until(paths, "the project", |s| s.projects.contains_key(&project));
+    let mut saved = state.projects[&project].clone();
+    saved.autonomy = Some(Level::Autonomous);
+    ask(paths, Action::Save(saved));
+    let draft = Draft {
+        project,
+        description: "Correct failed checks".into(),
+        work,
+        attempt_limit: Some(8),
+        autonomy: Some(Level::Autonomous),
+        ..Default::default()
+    };
+    let review = ask(paths, Action::Preview(draft)).review_id.unwrap();
+    ask(paths, Action::LaunchReviewed(review)).saved.unwrap()
+}
+
+#[test]
+fn a_failed_check_is_corrected_without_the_user_at_level_4() {
+    let check = if cfg!(windows) {
+        r"mkdir ..\once 2>nul && exit 3 || exit 0"
+    } else {
+        "mkdir ../once 2>/dev/null && exit 3 || exit 0"
+    };
+    let (_dir, _repo, paths, _process, project) = lab(check);
+    let task = autonomous(&paths, project, vec![job("one", Scenario::Edit, &[])]);
+    let state = until(&paths, "the corrected work", |s| {
+        s.matches(&s.tasks[&task], Status::Completed)
+    });
+    let second = &state.workers[&(task * 100 + 1)];
+    assert_eq!(state.workers[&(task * 100)].replaced_by, Some(second.id));
+    assert_eq!(second.delegated.as_ref().unwrap().source, Author::Rule);
+    assert!(second.config.context.contains("## Failed check"));
+    assert_eq!(state.tasks[&task].attempts, 2);
+}
+
+#[test]
+fn two_equal_failures_pause_the_correction_and_nothing_else() {
+    let file = Path::new("mandoor-simulation").join("one.md");
+    let check = if cfg!(windows) {
+        format!("if exist {} exit 1", file.display())
+    } else {
+        format!("test ! -e {}", file.display())
+    };
+    let (_dir, _repo, paths, process, project) = lab(&check);
+    let work = ["one", "two"].map(|role| job(role, Scenario::Edit, &[]));
+    let task = autonomous(&paths, project, work.into());
+    let held = |s: &State| {
+        let mut all = s.tasks[&task].workers.iter().map(|id| &s.workers[id]);
+        all.find(|w| s.repeated_failure(w).is_some()).map(|w| w.id)
+    };
+    let state = until(&paths, "two equal failures", |s| held(s).is_some());
+    let paused = &state.workers[&held(&state).unwrap()];
+    let [before, last] = state.repeated_failure(paused).unwrap();
+    assert_eq!(before.replaced_by, Some(last.id));
+    assert_eq!(state.display_status(paused), Status::WaitingInput);
+    assert_eq!(paused.config.context.matches("## Failed check").count(), 1);
+    // Another agent is no way around the pause.
+    for w in [paused, last] {
+        assert!(!state.can_hand_off(w));
+        let offer = Action::OfferHandoff {
+            worker: w.id,
+            agent: "beta".into(),
+        };
+        assert!(runtime::send(&paths, &offer).unwrap().error.is_some());
+    }
+    // The other item does not wait for this decision.
+    until(&paths, "the unrelated work", |s| {
+        s.workers[&(task * 100 + 1)].done()
+    });
+
+    // A restart keeps the pause and the remaining attempts.
+    let used = state.tasks[&task].attempts;
+    drop(process);
+    let _second = start(&paths);
+    let state = until(&paths, "the restarted runtime", |s| {
+        s.tasks.contains_key(&task)
+    });
+    assert_eq!(
+        (held(&state), state.tasks[&task].attempts),
+        (Some(paused.id), used)
+    );
+
+    // The user can go on. The next equal failure pauses it again.
+    let worker = Some(paused.id);
+    ask(&paths, Action::Continue { task, worker });
+    let state = until(&paths, "the third equal failure", |s| {
+        held(s).is_some_and(|id| Some(id) != worker)
+    });
+    // The other item may have changed the revision. A failure on a new one
+    // counts again from the start.
+    let attempts = state.tasks[&task].attempts;
+    assert!(
+        (used + 1..=used + 2).contains(&attempts),
+        "{used} {attempts}"
+    );
+    let id = held(&state).unwrap();
+    let session = state.workers[&id].session;
+    ask(
+        &paths,
+        Action::CancelWorker {
+            worker: id,
+            session,
+        },
+    );
+    let state = until(&paths, "the cancelled item", |s| {
+        s.workers[&id].status() == Status::Cancelled
+    });
+    assert_eq!(held(&state), None);
+}
+
+#[test]
+fn a_rejection_by_a_reviewer_never_starts_a_correction_at_level_4() {
+    use mandoor::{
+        autonomy::Level,
+        criteria::{Criterion, Progress},
+    };
+    let (_dir, _repo, paths, process, project) = lab("git log -1");
+    let first = autonomous(&paths, project, vec![job("one", Scenario::Edit, &[])]);
+    until(&paths, "the work without a reviewer", |s| {
+        s.matches(&s.tasks[&first], Status::Completed)
+    });
+    let mut reviewer = job("check", Scenario::Fail, &[0]);
+    reviewer.assignment.instructions = "Look only".into();
+    let draft = Draft {
+        project,
+        description: "Export orders".into(),
+        work: vec![job("one", Scenario::Edit, &[]), reviewer],
+        criteria: vec![Criterion {
+            output: None,
+            text: "All orders".into(),
+            check: "Compare 25 order IDs".into(),
+            owner: Some(0),
+            verifier: Some(1),
+        }],
+        attempt_limit: Some(8),
+        autonomy: Some(Level::Autonomous),
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft)).review_id.unwrap();
+    let task = ask(&paths, Action::LaunchReviewed(review)).saved.unwrap();
+    let rejected = |s: &State| s.progress(&s.tasks[&task], 0) == Progress::Rejected;
+    until(&paths, "the rejection", rejected);
+    // Neither time nor a restart turns the finding into another attempt.
+    thread::sleep(Duration::from_secs(2));
+    drop(process);
+    let _second = start(&paths);
+    until(&paths, "the restarted runtime", |s| {
+        s.tasks.contains_key(&task)
+    });
+    thread::sleep(Duration::from_secs(2));
+    let state = ask(&paths, Action::Get).view.unwrap().state;
+    assert!(rejected(&state));
+    let record = &state.tasks[&task];
+    assert_eq!((record.attempts, record.workers.len()), (2, 2));
+    assert!((record.workers.iter()).all(|id| state.workers[id].replaced_by.is_none()));
+}
+
+#[test]
+fn a_planned_input_needs_earlier_work_that_creates_it() {
+    let (_dir, repo, paths, _process, project) = lab("git log -1");
+    let made = "mandoor-simulation/one.md";
+    let draft = |file: &str, scope: &str, after: &[usize]| {
+        let mut first = job("one", Scenario::Edit, &[]);
+        first.scope = vec![scope.into()];
+        let mut second = job("two", Scenario::Edit, after);
+        second.assignment.planned = vec![file.into()];
+        Draft {
+            project,
+            description: "Write a contract, then use it".into(),
+            work: vec![first, second],
+            ..Default::default()
+        }
+    };
+    let failure = |draft: Draft| {
+        let reply = mandoor::runtime::send(&paths, &Action::Preview(draft)).unwrap();
+        let checks = reply.checks;
+        let failed = (checks.iter()).filter(|c| c.outcome == mandoor::preflight::Outcome::Failed);
+        failed
+            .map(|c| format!("{} {}\n", c.name, c.reason))
+            .collect::<String>()
+    };
+    // No order, another scope and a path outside the project are all refused.
+    assert!(failure(draft(made, "mandoor-simulation", &[])).contains("Item 2 needs"));
+    assert!(failure(draft(made, "docs", &[0])).contains("Item 2 needs"));
+    assert!(failure(draft("../api.md", "docs", &[0])).contains("Planned inputs of item 2"));
+    // A reference to the missing file points to the planned input.
+    let mut wrong = draft(made, "mandoor-simulation", &[0]);
+    let files = std::mem::take(&mut wrong.work[1].assignment.planned);
+    wrong.work[1].assignment.references = files.iter().map(Into::into).collect();
+    assert!(failure(wrong).contains("name it as a planned input"));
+
+    let launch = |draft: Draft| {
+        let review = ask(&paths, Action::Preview(draft));
+        ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+            .saved
+            .unwrap()
+    };
+    let task = launch(draft(made, "mandoor-simulation", &[0]));
+    let state = until(&paths, "both items", |s| {
+        s.tasks[&task].workers.iter().all(|id| s.workers[id].done())
+    });
+    let used = &state.workers[&(task * 100 + 1)];
+    assert!(used.config.context.contains(made));
+    assert!(!repo.join(made).exists());
+
+    // The first item finishes without the promised file, so the second waits.
+    let task = launch(draft(
+        "mandoor-simulation/api.md",
+        "mandoor-simulation",
+        &[0],
+    ));
+    let state = until(&paths, "the missing input", |s| {
+        let reason = &s.workers[&(task * 100 + 1)].progress.reason;
+        reason
+            .as_ref()
+            .is_some_and(|r| r.text.contains("without creating"))
+    });
+    let waiting = &state.workers[&(task * 100 + 1)];
+    assert_eq!(waiting.status(), Status::Queued);
+    assert_eq!(
+        state.missing_input(waiting),
+        Some("mandoor-simulation/api.md")
+    );
+}
+
+#[test]
 fn a_rejected_result_returns_to_its_owner_and_old_evidence_expires() {
     use mandoor::criteria::{Criterion, Progress};
 
@@ -1998,6 +2784,7 @@ fn a_rejected_result_returns_to_its_owner_and_old_evidence_expires() {
     // The fixture has edits of the user that must stay as they are.
     let before = checkout(&repo);
     let criterion = |text: &str, owner| Criterion {
+        output: None,
         text: text.into(),
         check: "Compare 25 order IDs".into(),
         owner: Some(owner),
@@ -2074,12 +2861,96 @@ fn a_rejected_result_returns_to_its_owner_and_old_evidence_expires() {
     assert!(last.workers[&page].replaced_by.is_none());
     assert_eq!(record.verdicts.iter().filter(|v| !v.passed).count(), 2);
     assert!(refused(offer("Again")).contains("not rejected"));
+    // The result names its revision, and its command really opens it.
+    let branch = tree(&paths, task, None).branch;
+    let rejected = first.outcome(&first.tasks[&task], &branch).unwrap();
+    let line = |found: &mandoor::outcomes::Outcome, label: &str| {
+        let lines = found.lines.iter().find(|(name, _)| *name == label);
+        lines.unwrap_or_else(|| panic!("{label}")).1.clone()
+    };
+    assert!(line(&rejected, "Not verified").contains("Rejected"));
+    let ended = last.outcome(record, &branch).unwrap();
+    assert!(line(&ended, "Outcome").starts_with("2 of 2"));
+    assert!(line(&ended, "Where it is").contains(&branch));
+    assert!(ended.lines.iter().any(|(name, _)| *name == "Simulated"));
+    let run = |label: &str| {
+        let found = ended.commands.iter().find(|(name, _)| *name == label);
+        found.unwrap_or_else(|| panic!("{label}")).1.clone()
+    };
+    let command = run("Try it");
+    // The hooks of this repository fail on purpose.
+    let mut args = vec!["-c", "core.hooksPath=/dev/null"];
+    args.extend(command.split(' ').skip(1));
+    git(&repo, &args);
+    let opened = repo.parent().unwrap().join(format!("mandoor-{task}"));
+    assert!(opened.join("mandoor-simulation").is_dir());
+    // Keep and undo work on any branch. Here they run on the old base.
+    let quiet = |command: &str| {
+        let mut args = vec!["-c", "core.hooksPath=/dev/null"];
+        args.extend(command.split(' ').skip(1));
+        git(&opened, &args);
+    };
+    let base = &record.combined.as_ref().unwrap().repository.base;
+    quiet(&format!("git checkout -q --detach {base}"));
+    assert!(!opened.join("mandoor-simulation").exists());
+    quiet(&run("Keep it"));
+    assert!(opened.join("mandoor-simulation").is_dir());
+    quiet(&run("Undo the merge"));
+    assert_eq!(&git(&opened, &["rev-parse", "HEAD"]), base);
+    git(&repo, &["worktree", "remove", opened.to_str().unwrap()]);
     // The user's own checkout never changed.
     assert_eq!(checkout(&repo), before);
     let timeline = ask(&paths, Action::Timeline(task)).timeline.unwrap();
     let text = serde_json::to_string(&timeline).unwrap();
     assert!(text.contains("rejected result 1") && text.contains("found result 1 to be met"));
     assert!(text.contains("You returned it for correction"));
+    // The records keep the failed first checks apart from the final result.
+    let found = ask(&paths, Action::Performance(Some(project))).performance;
+    let sum = |f: fn(&mandoor::performance::Record) -> usize| -> usize {
+        found.iter().map(|(_, record)| f(record)).sum()
+    };
+    assert_eq!((sum(|r| r.attempts), sum(|r| r.replaced)), (5, 2));
+    assert_eq!(
+        (sum(|r| r.first_checks.0), sum(|r| r.first_checks.1)),
+        (0, 2)
+    );
+    assert_eq!((sum(|r| r.verified.0), sum(|r| r.verified.1)), (2, 2));
+    assert!(
+        found
+            .iter()
+            .all(|(setup, r)| setup.simulated && r.working > 0)
+    );
+    let other = ask(&paths, Action::Performance(Some(project + 1))).performance;
+    assert!(other.is_empty());
+
+    // The draft of a note names the results. Only saving links the commit.
+    use mandoor::memory::{self, Kind, Note};
+    let note = memory::draft(&last, record).unwrap();
+    assert_eq!((note.kind, note.task), (Kind::Outcome, Some(task)));
+    assert!(
+        note.text
+            .starts_with("Export filtered orders\nEvery result passed")
+    );
+    assert!(note.text.contains("All orders") && note.text.contains("A button"));
+    assert!(ask(&paths, Action::Memory(project)).memory.is_empty());
+    let tip = Some(record.combined.as_ref().unwrap().tip.clone());
+    let saved = ask(&paths, Action::Remember(project, note.clone()));
+    assert_eq!(saved.memory[0].entry.revision, tip);
+    // A correction keeps the commit, and a note without a task has none.
+    let again = Note {
+        id: saved.saved,
+        text: "Exports pass".into(),
+        ..note
+    };
+    let saved = ask(&paths, Action::Remember(project, again));
+    assert_eq!(saved.memory[0].entry.revision, tip);
+    let plain = Note {
+        text: "Use euros".into(),
+        ..Default::default()
+    };
+    let saved = ask(&paths, Action::Remember(project, plain));
+    assert_eq!(saved.memory[0].entry.revision, None);
+    assert!(memory::draft(&first, &first.tasks[&task]).is_none_or(|n| n.kind == Kind::Question));
 }
 
 #[test]
@@ -2276,4 +3147,105 @@ fn a_lost_receipt_for_a_correction_keeps_the_edit_apart() {
     let workspace = state.workers[&second].workspace.as_ref().unwrap();
     assert!(workspace.blocked.is_some() && !workspace.merged);
     drop(process);
+}
+
+#[test]
+fn reviewed_contract_revision_keeps_the_old_edit_and_expires_its_consent() {
+    use mandoor::criteria::{Criterion, Output};
+    let (_dir, repo, paths, process, project) = lab("git log -1");
+    let before = checkout(&repo);
+    let mut producer = job("one", Scenario::Complete, &[]);
+    producer.assignment.writes = mandoor::config::Policy::Deny;
+    let mut writer = job("two", Scenario::Edit, &[1]);
+    writer.scope = vec!["other".into()];
+    let draft = Draft {
+        project,
+        description: "Use the reviewed pagination contract for the CSV".into(),
+        work: vec![producer, job("check", Scenario::Complete, &[0]), writer],
+        criteria: vec![Criterion {
+            owner: Some(0),
+            verifier: Some(1),
+            text: "Cursor pagination".into(),
+            check: "Verify all pages".into(),
+            output: Some(Output {
+                id: "pagination".into(),
+                consumers: vec![2],
+            }),
+        }],
+        ..Default::default()
+    };
+    let review = ask(&paths, Action::Preview(draft));
+    let task = ask(&paths, Action::LaunchReviewed(review.review_id.unwrap()))
+        .saved
+        .unwrap();
+    let author = task * 100;
+    let old = author + 2;
+    let pending = |s: &State| s.latest(old).unwrap().needs_consent();
+    let wait = |label| until_with_timeout(&paths, label, pending, Duration::from_secs(60));
+    let v1 = wait("v1 edit");
+    let original = v1.workers[&old].workspace.as_ref().unwrap().clone();
+    assert_eq!(v1.workers[&old].inputs[0].producer, author);
+    let offer = ask(
+        &paths,
+        Action::OfferRevision {
+            task,
+            criterion: 0,
+            correction: "Use pagination v2".into(),
+        },
+    )
+    .returning
+    .unwrap();
+    let impact = offer.revision.as_ref().unwrap();
+    assert_eq!(impact.retained, [(old, original.clone())]);
+    let mut modified = offer.clone();
+    modified.revision.as_mut().unwrap().retained.clear();
+    assert!(
+        runtime::send(&paths, &Action::Return(modified))
+            .unwrap()
+            .error
+            .is_some()
+    );
+    ask(&paths, Action::Return(offer.clone()));
+    drop(process);
+    let _restarted = start(&paths);
+    let mut v2 = wait("fresh edit requiring its own consent");
+    let new = v2.latest(old).unwrap();
+    let new_id = new.id;
+    assert_ne!(new_id, old);
+    assert_eq!(new.inputs[0].producer, author + 3);
+    assert_eq!(new.inputs[0].verifier, author + 4);
+    assert_eq!(v2.workers[&old].workspace.as_ref(), Some(&original));
+    assert!(tree(&paths, task, Some(old)).path.is_dir());
+    for late in [Action::AcceptChanges(old), Action::Return(offer)] {
+        assert!(runtime::send(&paths, &late).unwrap().error.is_some());
+    }
+    let late = Event {
+        id: v2.revision + 1,
+        at: runtime::now(),
+        integration: None,
+        change: Change::Combined(old, original.head.unwrap()),
+    };
+    assert!(v2.apply(&late).is_err());
+    assert_eq!(v2.tasks[&task].combined, v1.tasks[&task].combined);
+    // Even a merge from the current worker cannot use the old input
+    // identity, regardless of which Git commit it reports.
+    let mut stale = v2.clone();
+    let w = stale.workers.get_mut(&new_id).unwrap();
+    w.inputs[0].producer = author;
+    w.workspace.as_mut().unwrap().accepted = true;
+    let result = Event {
+        change: Change::Combined(new_id, w.workspace.as_ref().unwrap().head.clone().unwrap()),
+        ..late
+    };
+    let reason = stale.apply(&result).unwrap_err().to_string();
+    assert!(reason.contains("earlier version"), "{reason}");
+    assert_eq!(stale.tasks[&task].combined, v1.tasks[&task].combined);
+    ask(&paths, Action::AcceptChanges(new_id));
+    until_with_timeout(
+        &paths,
+        "v2 merged",
+        |s| s.workers[&new_id].done(),
+        Duration::from_secs(60),
+    );
+    assert_eq!(checkout(&repo), before);
 }

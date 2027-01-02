@@ -162,10 +162,14 @@ impl Ui {
                     .and_then(|s| s.model.as_deref())
             })
             .unwrap_or(fallback);
-        let initial = if matches!(slot, Slot::Work(_)) || seed.is_empty() {
-            Value::Inherit
-        } else {
-            Value::Id(seed.to_owned())
+        let initial = match slot {
+            Slot::Work(i) => self.work[i]
+                .assignment
+                .model
+                .clone()
+                .map_or(Value::Inherit, Value::Id),
+            _ if seed.is_empty() => Value::Inherit,
+            _ => Value::Id(seed.to_owned()),
         };
         let selected = match self.fields.get(&key) {
             Some(Field::Model(p)) => p
@@ -212,6 +216,7 @@ impl Ui {
             title: "Custom model ID".into(),
             icon: Icon::Cpu,
         });
+        let focus = self.focus_input.as_ref() == Some(&key);
         let field = self.fields.entry(key).or_insert_with(|| {
             let selection = cx.new(|cx| {
                 let mut select =
@@ -241,19 +246,24 @@ impl Ui {
                 s.set_selected_value(&selected, window, cx);
             });
         }
-        col()
-            .gap_1()
-            .flex_1()
-            .min_w_0()
-            .child(hint(label, cx))
-            .child(
-                Select::new(&picker.selection)
-                    .accessibility_label(label)
-                    .search_placeholder("Search models")
-                    .menu_max_h(px(240.)),
-            )
-            .when(selected == Value::Custom, |d| {
-                d.child(Input::new(&picker.custom))
-            })
+        if focus {
+            self.focus_input = None;
+            let state = picker.selection.clone();
+            window.defer(cx, move |w, cx| state.update(cx, |s, cx| s.focus(w, cx)));
+        }
+        review::reveal(
+            col().gap_1().flex_1().min_w_0().child(hint(label, cx)),
+            focus,
+            &self.editor_scroll,
+        )
+        .child(
+            Select::new(&picker.selection)
+                .accessibility_label(label)
+                .search_placeholder("Search models")
+                .menu_max_h(px(240.)),
+        )
+        .when(selected == Value::Custom, |d| {
+            d.child(Input::new(&picker.custom))
+        })
     }
 }

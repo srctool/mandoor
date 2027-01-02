@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"demo","model":"fixture"}
+{"type":"text","text":"interim"}
+{"type":"result","session_id":"demo","exit_code":0,"text":"answer","tokens":{"input":4,"output":1}}
+{"type":"input_request","prompt":"PRIVATE"}
+{"type":"approval_request","request_id":"PRIVATE"}
+{"type":"tool_use","name":"test","input":{"path":"PRIVATE"}}
+{"type":"file_changed","path":"PRIVATE"}

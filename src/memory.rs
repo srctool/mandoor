@@ -3,7 +3,7 @@
 //! a prompt. They approve nothing and grant no permission.
 use crate::{
     config::{self, Project},
-    engine::{Draft, Id},
+    engine::{Draft, Id, State, Status, Task},
     paths::{Paths, write_yaml},
 };
 use anyhow::{Context, Result, ensure};
@@ -67,6 +67,9 @@ pub struct Entry {
     /// The task it came from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<Id>,
+    /// The combined commit of that task when the note was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub saved: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<File>,
@@ -152,7 +155,7 @@ fn hash(root: &Path, file: &Path) -> Result<String> {
 }
 
 /// Catches pasted keys with a well-known shape. It cannot find every secret.
-fn secret(text: &str) -> bool {
+pub(crate) fn secret(text: &str) -> bool {
     text.contains("-----BEGIN ")
         || text
             .split(|c: char| c.is_whitespace() || "\"'`=:,;()".contains(c))
@@ -187,7 +190,14 @@ pub(crate) fn check(text: &str, why: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn remember(paths: &Paths, project: &Project, note: Note, now: u64) -> Result<Id> {
+/// `revision` comes from the recorded task, never from the user.
+pub fn remember(
+    paths: &Paths,
+    project: &Project,
+    note: Note,
+    revision: Option<String>,
+    now: u64,
+) -> Result<Id> {
     let text = note.text.trim().to_owned();
     let why = note.why.trim().to_owned();
     check(&text, &why)?;
@@ -207,12 +217,15 @@ pub fn remember(paths: &Paths, project: &Project, note: Note, now: u64) -> Resul
         })
         .collect::<Result<_>>()?;
     let mut store = load(paths, project.id)?;
+    let mut revision = revision;
     let id = match note.id {
         Some(id) => {
-            ensure!(
-                store.entries.iter().any(|e| e.id == id),
-                "This note was removed"
-            );
+            let old = store.entries.iter().find(|e| e.id == id);
+            let old = old.context("This note was removed")?;
+            // A new wording proves nothing about a later commit.
+            if old.task == note.task {
+                revision.clone_from(&old.revision);
+            }
             // The newest confirmed version replaces the old one.
             store.entries.retain(|e| e.id != id);
             id
@@ -232,11 +245,51 @@ pub fn remember(paths: &Paths, project: &Project, note: Note, now: u64) -> Resul
         text,
         why,
         task: note.task,
+        revision,
         saved: now,
         files,
     });
     save(paths, project.id, &store)?;
     Ok(id)
+}
+
+/// A starting point for the user, from recorded results only. It never holds
+/// what a worker wrote, and nothing is saved before the user confirms it.
+pub fn draft(state: &State, task: &Task) -> Option<Note> {
+    if !state.settled(task) {
+        return None;
+    }
+    let summary = state.session_summary(task);
+    let finished = state.matches(task, Status::Completed);
+    let open = summary.required > summary.passed || summary.unchecked > 0;
+    let verified = finished && summary.required > 0 && !open;
+    let brief: String = (task.description.lines().next().unwrap_or_default())
+        .chars()
+        .take(200)
+        .collect();
+    let end = match (finished, verified) {
+        (_, true) => "Every result passed its independent check.",
+        (true, _) => "Finished without a full independent check.",
+        _ => "Ended before it was finished.",
+    };
+    let mut text = format!("{brief}\n{end}");
+    for (index, progress) in &summary.results {
+        let line = format!("\n{}: {}", progress.label(), task.criteria[*index].text);
+        if text.len() + line.len() > MAX_TEXT {
+            break;
+        }
+        text.push_str(&line);
+    }
+    Some(Note {
+        kind: if verified {
+            Kind::Outcome
+        } else {
+            Kind::Question
+        },
+        text,
+        task: Some(task.id),
+        ..Default::default()
+    })
 }
 
 /// Settings of tasks that already started keep the text they were given.
@@ -436,6 +489,9 @@ pub(crate) fn section(notes: &[Recalled]) -> String {
         if !e.why.is_empty() {
             text.push_str(&format!(" Reason: {}", e.why.replace('\n', " ")));
         }
+        if let Some(commit) = &e.revision {
+            text.push_str(&format!(" Noted at commit {commit:.12}."));
+        }
         if !note.stale.is_empty() {
             let files: Vec<_> = note.stale.iter().map(|f| f.display().to_string()).collect();
             text.push_str(&format!(
@@ -487,8 +543,15 @@ mod tests {
             text: text.into(),
             ..Default::default()
         };
-        let old = remember(&paths, &project, note("Invoices use euros"), DAY).unwrap();
-        let fresh = remember(&paths, &project, note("Invoices need review"), 20 * DAY).unwrap();
+        let old = remember(&paths, &project, note("Invoices use euros"), None, DAY).unwrap();
+        let fresh = remember(
+            &paths,
+            &project,
+            note("Invoices need review"),
+            None,
+            20 * DAY,
+        )
+        .unwrap();
         let draft = Draft {
             description: "Sort the invoices".into(),
             ..Default::default()
@@ -519,7 +582,7 @@ mod tests {
             id: Some(old),
             ..note("Invoices use euros")
         };
-        remember(&paths, &project, again, now).unwrap();
+        remember(&paths, &project, again, None, now).unwrap();
         assert!(forget_expired(&paths, 1, &[old], now).is_err());
         assert_eq!(used(now), [old, fresh]);
         forget_expired(&paths, 1, &[fresh], 60 * DAY).unwrap();
